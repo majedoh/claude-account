@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-import ServiceManagement
 
 public enum MenuBarStyleMode: String, CaseIterable, Codable, Sendable, Identifiable {
     case window
@@ -78,10 +77,23 @@ public final class AppSettings {
         static let syncSettingsJSON = "ClaudeAccountBar.syncSettingsJSON"
         static let syncCommandsDir = "ClaudeAccountBar.syncCommandsDir"
         static let syncAgentsDir = "ClaudeAccountBar.syncAgentsDir"
+        static let syncSkillsDir = "ClaudeAccountBar.syncSkillsDir"
+        static let dangerouslySkipPermissions = "ClaudeAccountBar.dangerouslySkipPermissions"
+        static let continueSessionOnLaunch = "ClaudeAccountBar.continueSessionOnLaunch"
+        static let additionalClaudeFlags = "ClaudeAccountBar.additionalClaudeFlags"
+        static let defaultWorkingDirectoryPath = "ClaudeAccountBar.defaultWorkingDirectoryPath"
+        static let recentWorkingDirectoryPaths = "ClaudeAccountBar.recentWorkingDirectoryPaths"
+        static let includeDefaultClaudeProfile = "ClaudeAccountBar.includeDefaultClaudeProfile"
+        static let cachedProfileIdentities = "ClaudeAccountBar.cachedProfileIdentities"
     }
+
+    private static let maxRecentWorkingDirectories = 8
 
     @ObservationIgnored
     private let defaults: UserDefaults
+
+    @ObservationIgnored
+    private let loginItemService: LoginItemService
 
     public var menuBarStyleMode: MenuBarStyleMode {
         didSet {
@@ -161,11 +173,58 @@ public final class AppSettings {
         }
     }
 
+    public var syncSkillsDir: Bool {
+        didSet {
+            defaults.set(syncSkillsDir, forKey: Keys.syncSkillsDir)
+        }
+    }
+
+    public var dangerouslySkipPermissions: Bool {
+        didSet {
+            defaults.set(dangerouslySkipPermissions, forKey: Keys.dangerouslySkipPermissions)
+        }
+    }
+
+    public var continueSessionOnLaunch: Bool {
+        didSet {
+            defaults.set(continueSessionOnLaunch, forKey: Keys.continueSessionOnLaunch)
+        }
+    }
+
+    public var additionalClaudeFlags: String {
+        didSet {
+            defaults.set(additionalClaudeFlags, forKey: Keys.additionalClaudeFlags)
+        }
+    }
+
+    public var defaultWorkingDirectoryPath: String {
+        didSet {
+            defaults.set(defaultWorkingDirectoryPath, forKey: Keys.defaultWorkingDirectoryPath)
+        }
+    }
+
+    public var recentWorkingDirectoryPaths: [String] {
+        didSet {
+            defaults.set(recentWorkingDirectoryPaths, forKey: Keys.recentWorkingDirectoryPaths)
+        }
+    }
+
+    public var includeDefaultClaudeProfile: Bool {
+        didSet {
+            defaults.set(includeDefaultClaudeProfile, forKey: Keys.includeDefaultClaudeProfile)
+        }
+    }
+
     public private(set) var launchAtLogin: Bool = false
     public private(set) var launchAtLoginError: String?
+    public private(set) var loginItemMode: LoginItemRegistrationMode = .disabled
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(
+        defaults: UserDefaults = .standard,
+        loginItemService: LoginItemService = LoginItemService()
+    ) {
         self.defaults = defaults
+        self.loginItemService = loginItemService
 
         if let rawStyle = defaults.string(forKey: Keys.menuBarStyleMode),
            let style = MenuBarStyleMode(rawValue: rawStyle) {
@@ -198,28 +257,89 @@ public final class AppSettings {
         self.syncSettingsJSON = Self.bool(in: defaults, key: Keys.syncSettingsJSON, defaultValue: true)
         self.syncCommandsDir = Self.bool(in: defaults, key: Keys.syncCommandsDir, defaultValue: true)
         self.syncAgentsDir = Self.bool(in: defaults, key: Keys.syncAgentsDir, defaultValue: true)
+        self.syncSkillsDir = Self.bool(in: defaults, key: Keys.syncSkillsDir, defaultValue: true)
+        self.dangerouslySkipPermissions = Self.bool(in: defaults, key: Keys.dangerouslySkipPermissions, defaultValue: true)
+        self.continueSessionOnLaunch = Self.bool(in: defaults, key: Keys.continueSessionOnLaunch, defaultValue: false)
+        self.additionalClaudeFlags = defaults.string(forKey: Keys.additionalClaudeFlags) ?? ""
+        self.defaultWorkingDirectoryPath = defaults.string(forKey: Keys.defaultWorkingDirectoryPath) ?? ""
+        let storedRecents = defaults.stringArray(forKey: Keys.recentWorkingDirectoryPaths) ?? []
+        self.recentWorkingDirectoryPaths = Array(storedRecents.prefix(Self.maxRecentWorkingDirectories))
+        self.includeDefaultClaudeProfile = Self.bool(
+            in: defaults,
+            key: Keys.includeDefaultClaudeProfile,
+            defaultValue: true
+        )
 
         refreshLaunchAtLoginStatus()
     }
 
+    public func loadCachedIdentities() -> [String: CachedProfileIdentity] {
+        guard let data = defaults.data(forKey: Keys.cachedProfileIdentities) else {
+            return [:]
+        }
+        return (try? JSONDecoder().decode([String: CachedProfileIdentity].self, from: data)) ?? [:]
+    }
+
+    public func saveCachedIdentities(_ identities: [String: CachedProfileIdentity]) {
+        guard let data = try? JSONEncoder().encode(identities) else {
+            return
+        }
+        defaults.set(data, forKey: Keys.cachedProfileIdentities)
+    }
+
+    public func recordWorkingDirectory(_ path: String) {
+        let normalized = Self.normalizeDirectoryPath(path)
+        guard !normalized.isEmpty else { return }
+
+        var updated = recentWorkingDirectoryPaths.filter {
+            Self.normalizeDirectoryPath($0) != normalized
+        }
+        updated.insert(normalized, at: 0)
+        if updated.count > Self.maxRecentWorkingDirectories {
+            updated = Array(updated.prefix(Self.maxRecentWorkingDirectories))
+        }
+        recentWorkingDirectoryPaths = updated
+        defaultWorkingDirectoryPath = normalized
+    }
+
+    public func clearWorkingDirectory() {
+        defaultWorkingDirectoryPath = ""
+    }
+
+    public func removeRecentWorkingDirectory(_ path: String) {
+        let normalized = Self.normalizeDirectoryPath(path)
+        recentWorkingDirectoryPaths.removeAll { entry in
+            entry == path || (!normalized.isEmpty && Self.normalizeDirectoryPath(entry) == normalized)
+        }
+        let currentDefaultNormalized = Self.normalizeDirectoryPath(defaultWorkingDirectoryPath)
+        if defaultWorkingDirectoryPath == path || (!normalized.isEmpty && currentDefaultNormalized == normalized) {
+            defaultWorkingDirectoryPath = ""
+        }
+    }
+
     public func refreshLaunchAtLoginStatus() {
-        let status = SMAppService.mainApp.status
-        launchAtLogin = (status == .enabled || status == .requiresApproval)
+        let status = loginItemService.currentStatus()
+        launchAtLogin = status.isEnabled
+        loginItemMode = status.mode
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {
         launchAtLoginError = nil
         do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
-            refreshLaunchAtLoginStatus()
+            let status = try loginItemService.setEnabled(enabled)
+            launchAtLogin = status.isEnabled
+            loginItemMode = status.mode
         } catch {
             launchAtLoginError = error.localizedDescription
             refreshLaunchAtLoginStatus()
         }
+    }
+
+    private static func normalizeDirectoryPath(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL.path
     }
 
     private static func bool(in defaults: UserDefaults, key: String, defaultValue: Bool) -> Bool {

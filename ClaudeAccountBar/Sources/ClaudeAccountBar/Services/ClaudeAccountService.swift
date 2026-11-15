@@ -438,15 +438,86 @@ public final class ClaudeAccountService: Sendable {
         )
     }
 
-    // MARK: - Snapshot & Operations
+    // MARK: - CLI Cross-Checking & Snapshot
+
+    public func fetchCurrentProfileCLI(
+        paths: ClaudeAccountPaths,
+        managerURL: URL,
+        preserveAuthEnvironment: Bool = false
+    ) async throws -> String? {
+        if paths.hasDualStateConflict {
+            throw ClaudeAccountError.ambiguousDualState(
+                primary: paths.stateFileURL.path,
+                legacy: paths.resolvedLegacyConflictStatePath
+            )
+        }
+
+        let arguments = managerURL.lastPathComponent == "claude"
+            ? ["account", "current"]
+            : ["current"]
+
+        let command = SubprocessCommand(
+            executableURL: managerURL,
+            arguments: arguments,
+            environmentOverrides: Self.homeEnvironmentOverrides(for: paths),
+            preserveAuthEnvironment: preserveAuthEnvironment,
+            timeout: .seconds(5)
+        )
+
+        let result = try await runner.run(command)
+        if result.succeeded {
+            let trimmed = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        let combined = (result.stderr + "\n" + result.stdout).lowercased()
+        if combined.contains("no active profile") {
+            return nil
+        }
+
+        throw ClaudeAccountError.commandFailed(Self.failureMessage(from: result))
+    }
+
+    public func fetchProfileListCLI(
+        paths: ClaudeAccountPaths,
+        managerURL: URL,
+        preserveAuthEnvironment: Bool = false
+    ) async throws -> [String] {
+        if paths.hasDualStateConflict {
+            throw ClaudeAccountError.ambiguousDualState(
+                primary: paths.stateFileURL.path,
+                legacy: paths.resolvedLegacyConflictStatePath
+            )
+        }
+
+        let arguments = managerURL.lastPathComponent == "claude"
+            ? ["account", "list"]
+            : ["list"]
+
+        let command = SubprocessCommand(
+            executableURL: managerURL,
+            arguments: arguments,
+            environmentOverrides: Self.homeEnvironmentOverrides(for: paths),
+            preserveAuthEnvironment: preserveAuthEnvironment,
+            timeout: .seconds(5)
+        )
+
+        let result = try await runner.run(command)
+        guard result.succeeded else {
+            throw ClaudeAccountError.commandFailed(Self.failureMessage(from: result))
+        }
+
+        return Self.parseListOutput(result.stdout).profiles
+    }
 
     public func loadSnapshot(
         paths: ClaudeAccountPaths,
         customManagerPath: String = "",
-        preserveAuthEnvironment: Bool = false
+        preserveAuthEnvironment: Bool = false,
+        includeDefaultProfile: Bool = false,
+        defaultModeActive: Bool = false,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) async -> AccountSnapshot {
-        _ = preserveAuthEnvironment
-
         if paths.hasDualStateConflict {
             let error = ClaudeAccountError.ambiguousDualState(
                 primary: paths.stateFileURL.path,
@@ -455,7 +526,8 @@ public final class ClaudeAccountService: Sendable {
             let health = checkHealth(
                 paths: paths,
                 customManagerPath: customManagerPath,
-                stateFile: nil
+                stateFile: nil,
+                homeDirectory: homeDirectory
             )
             return AccountSnapshot(
                 profiles: [],
@@ -468,64 +540,166 @@ public final class ClaudeAccountService: Sendable {
         }
 
         let stateFileURL = paths.stateFileURL
-        guard FileManager.default.fileExists(atPath: stateFileURL.path) else {
-            let health = checkHealth(
+        let parsedStateFile: ClaudeAccountStateFile?
+
+        if FileManager.default.fileExists(atPath: stateFileURL.path) {
+            do {
+                let data = try Data(contentsOf: stateFileURL)
+                parsedStateFile = try Self.parseStateData(data)
+            } catch {
+                let baseHealth = checkHealth(
+                    paths: paths,
+                    customManagerPath: customManagerPath,
+                    stateFile: nil,
+                    homeDirectory: homeDirectory
+                )
+                let message = error.localizedDescription
+                var updatedIssues = baseHealth.issues
+                updatedIssues.append(.stateIssue(message: message))
+                let updatedHealth = HealthCheckStatus(
+                    managerURL: baseHealth.managerURL,
+                    shimURL: baseHealth.shimURL,
+                    shimDirectoryURL: baseHealth.shimDirectoryURL,
+                    realClaudeURL: baseHealth.realClaudeURL,
+                    isShimAheadInPath: baseHealth.isShimAheadInPath,
+                    issues: updatedIssues
+                )
+                return AccountSnapshot(
+                    profiles: [],
+                    activeProfileName: nil,
+                    realClaudeURL: updatedHealth.realClaudeURL,
+                    health: updatedHealth,
+                    lastUpdated: Date(),
+                    errorMessage: message
+                )
+            }
+        } else {
+            parsedStateFile = nil
+        }
+
+        let health = checkHealth(
+            paths: paths,
+            customManagerPath: customManagerPath,
+            stateFile: parsedStateFile,
+            homeDirectory: homeDirectory
+        )
+
+        var cliNames: [String] = []
+        var cliCurrent: String?
+
+        if let managerURL = health.managerURL {
+            cliNames = (try? await fetchProfileListCLI(
                 paths: paths,
-                customManagerPath: customManagerPath,
-                stateFile: nil
+                managerURL: managerURL,
+                preserveAuthEnvironment: preserveAuthEnvironment
+            )) ?? []
+
+            cliCurrent = try? await fetchCurrentProfileCLI(
+                paths: paths,
+                managerURL: managerURL,
+                preserveAuthEnvironment: preserveAuthEnvironment
             )
+        }
+
+        let stateProfilesByName = Dictionary(
+            uniqueKeysWithValues: (parsedStateFile?.profiles ?? []).map { ($0.name, $0) }
+        )
+        let resolvedManagedActive: String? = {
+            if let cliCurrent, !cliCurrent.isEmpty {
+                return cliCurrent
+            }
+            return parsedStateFile?.active
+        }()
+
+        let resolvedRealClaude = health.realClaudeURL ?? parsedStateFile?.realClaude
+        let defaultClaudeDir = homeDirectory.appendingPathComponent(".claude", isDirectory: true)
+        let shouldIncludeDefault = includeDefaultProfile && (
+            FileManager.default.fileExists(atPath: defaultClaudeDir.path) || resolvedRealClaude != nil
+        )
+
+        var mergedNameSet = Set(stateProfilesByName.keys).union(cliNames)
+        if shouldIncludeDefault {
+            mergedNameSet.remove(AccountProfile.systemDefaultName)
+        }
+        let mergedNames = mergedNameSet.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+
+        if shouldIncludeDefault {
+            let effectiveDefaultActive = defaultModeActive || (resolvedManagedActive == nil)
+            let defaultProfile = AccountProfile(
+                name: AccountProfile.systemDefaultName,
+                configDir: defaultClaudeDir,
+                createdAt: nil,
+                isActive: effectiveDefaultActive,
+                index: 1,
+                authKind: .oauth,
+                storageKind: .systemDefault
+            )
+            let managedProfiles: [AccountProfile] = mergedNames.enumerated().map { offset, name in
+                let isManagedActive = !effectiveDefaultActive && (resolvedManagedActive == name)
+                if let existing = stateProfilesByName[name] {
+                    return AccountProfile(
+                        name: existing.name,
+                        configDir: existing.configDir,
+                        createdAt: existing.createdAt,
+                        isActive: isManagedActive,
+                        index: offset + 2,
+                        authKind: existing.authKind,
+                        storageKind: .managed
+                    )
+                } else {
+                    return AccountProfile(
+                        name: name,
+                        configDir: paths.profilesDirURL.appendingPathComponent(name, isDirectory: true),
+                        createdAt: nil,
+                        isActive: isManagedActive,
+                        index: offset + 2,
+                        authKind: .oauth,
+                        storageKind: .managed
+                    )
+                }
+            }
             return AccountSnapshot(
-                profiles: [],
-                activeProfileName: nil,
-                realClaudeURL: health.realClaudeURL,
+                profiles: [defaultProfile] + managedProfiles,
+                activeProfileName: effectiveDefaultActive ? AccountProfile.systemDefaultName : resolvedManagedActive,
+                realClaudeURL: resolvedRealClaude,
                 health: health,
                 lastUpdated: Date(),
                 errorMessage: nil
             )
         }
 
-        do {
-            let data = try Data(contentsOf: stateFileURL)
-            let stateFile = try Self.parseStateData(data)
-            let health = checkHealth(
-                paths: paths,
-                customManagerPath: customManagerPath,
-                stateFile: stateFile
-            )
-            return AccountSnapshot(
-                profiles: stateFile.profiles,
-                activeProfileName: stateFile.active,
-                realClaudeURL: health.realClaudeURL ?? stateFile.realClaude,
-                health: health,
-                lastUpdated: Date(),
-                errorMessage: nil
-            )
-        } catch {
-            let baseHealth = checkHealth(
-                paths: paths,
-                customManagerPath: customManagerPath,
-                stateFile: nil
-            )
-            let message = error.localizedDescription
-            var updatedIssues = baseHealth.issues
-            updatedIssues.append(.stateIssue(message: message))
-            let updatedHealth = HealthCheckStatus(
-                managerURL: baseHealth.managerURL,
-                shimURL: baseHealth.shimURL,
-                shimDirectoryURL: baseHealth.shimDirectoryURL,
-                realClaudeURL: baseHealth.realClaudeURL,
-                isShimAheadInPath: baseHealth.isShimAheadInPath,
-                issues: updatedIssues
-            )
-            return AccountSnapshot(
-                profiles: [],
-                activeProfileName: nil,
-                realClaudeURL: updatedHealth.realClaudeURL,
-                health: updatedHealth,
-                lastUpdated: Date(),
-                errorMessage: message
-            )
+        let mergedProfiles: [AccountProfile] = mergedNames.enumerated().map { offset, name in
+            if let existing = stateProfilesByName[name] {
+                return AccountProfile(
+                    name: existing.name,
+                    configDir: existing.configDir,
+                    createdAt: existing.createdAt,
+                    isActive: resolvedManagedActive == existing.name,
+                    index: offset + 1,
+                    authKind: existing.authKind,
+                    storageKind: .managed
+                )
+            } else {
+                return AccountProfile(
+                    name: name,
+                    configDir: paths.profilesDirURL.appendingPathComponent(name, isDirectory: true),
+                    createdAt: nil,
+                    isActive: resolvedManagedActive == name,
+                    index: offset + 1,
+                    authKind: .oauth,
+                    storageKind: .managed
+                )
+            }
         }
+
+        return AccountSnapshot(
+            profiles: mergedProfiles,
+            activeProfileName: resolvedManagedActive,
+            realClaudeURL: resolvedRealClaude,
+            health: health,
+            lastUpdated: Date(),
+            errorMessage: nil
+        )
     }
 
     public func switchAccount(
@@ -580,17 +754,38 @@ public final class ClaudeAccountService: Sendable {
             )
         }
 
-        let executableURL = realClaudeURL ?? paths.shimURL
-        let command = SubprocessCommand(
-            executableURL: executableURL,
-            arguments: ["auth", "status", "--json"],
-            environmentOverrides: [
-                "CLAUDE_CONFIG_DIR": profile.configDir.path,
-                "CLAUDE_SECURESTORAGE_CONFIG_DIR": profile.configDir.path
-            ],
-            preserveAuthEnvironment: preserveAuthEnvironment,
-            timeout: .seconds(10)
-        )
+        let command: SubprocessCommand
+        if profile.isSystemDefault {
+            guard let officialURL = Self.resolveOfficialClaudeForDefaultProfile(
+                realClaudeURL: realClaudeURL,
+                paths: paths
+            ) else {
+                return .failed(
+                    message: "Could not locate official Claude Code executable.",
+                    checkedAt: Date()
+                )
+            }
+            command = SubprocessCommand(
+                executableURL: officialURL,
+                arguments: ["auth", "status", "--json"],
+                environmentOverrides: [:],
+                removedEnvironmentKeys: ["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+                preserveAuthEnvironment: preserveAuthEnvironment,
+                timeout: .seconds(10)
+            )
+        } else {
+            let executableURL = realClaudeURL ?? paths.shimURL
+            command = SubprocessCommand(
+                executableURL: executableURL,
+                arguments: ["auth", "status", "--json"],
+                environmentOverrides: [
+                    "CLAUDE_CONFIG_DIR": profile.configDir.path,
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR": profile.configDir.path
+                ],
+                preserveAuthEnvironment: preserveAuthEnvironment,
+                timeout: .seconds(10)
+            )
+        }
 
         do {
             let result = try await runner.run(command)
@@ -760,15 +955,18 @@ public final class ClaudeAccountService: Sendable {
     ) -> Bool {
         let canonicalShimDir = canonicalPath(paths.shimDirURL)
         let canonicalShim = canonicalPath(paths.shimURL)
-        var sawOtherClaude = false
 
         if let pathValue = environment["PATH"] {
+            var sawOtherClaude = false
             for rawEntry in pathValue.split(separator: ":") {
                 let entry = expandPathComponent(String(rawEntry), homeDirectory: homeDirectory)
                 guard !entry.isEmpty else { continue }
                 let entryURL = URL(fileURLWithPath: entry, isDirectory: true)
                 if canonicalPath(entryURL) == canonicalShimDir {
-                    return !sawOtherClaude
+                    if !sawOtherClaude {
+                        return true
+                    }
+                    break
                 }
                 let candidateClaude = entryURL.appendingPathComponent("claude", isDirectory: false)
                 if isExecutableRegularFile(candidateClaude),
@@ -776,10 +974,6 @@ public final class ClaudeAccountService: Sendable {
                     sawOtherClaude = true
                 }
             }
-        }
-
-        if sawOtherClaude {
-            return false
         }
 
         return isShimPrependedInShellProfiles(
@@ -802,8 +996,12 @@ public final class ClaudeAccountService: Sendable {
         ]
 
         let shimPath = shimDirURL.path
+        let canonicalShimPath = canonicalPath(shimDirURL)
         let homePath = homeDirectory.path
         var candidateTokens: [String] = [shimPath]
+        if canonicalShimPath != shimPath {
+            candidateTokens.append(canonicalShimPath)
+        }
         if shimPath.hasPrefix(homePath + "/") {
             let relative = String(shimPath.dropFirst(homePath.count))
             candidateTokens.append("$HOME" + relative)
@@ -822,18 +1020,21 @@ public final class ClaudeAccountService: Sendable {
                     continue
                 }
                 for token in candidateTokens {
-                    guard let tokenRange = trimmed.range(of: token) else {
-                        continue
+                    if relativeRC.hasSuffix("config.fish"),
+                       trimmed.contains(token),
+                       trimmed.contains("fish_add_path"),
+                       !trimmed.contains("--append"),
+                       !trimmed.contains(" -a") {
+                        return true
                     }
-                    if relativeRC.hasSuffix("config.fish") {
-                        if trimmed.contains("fish_add_path")
-                            && !trimmed.contains("--append")
-                            && !trimmed.contains(" -a") {
-                            return true
-                        }
-                    }
-                    if trimmed.contains("PATH=") {
-                        if let pathVarRange = trimmed.range(of: "$PATH") ?? trimmed.range(of: "${PATH}") {
+                    if let pathAssignRange = trimmed.range(of: "PATH="),
+                       let tokenRange = trimmed.range(
+                           of: token,
+                           range: pathAssignRange.upperBound..<trimmed.endIndex
+                       ) {
+                        let restRange = pathAssignRange.upperBound..<trimmed.endIndex
+                        if let pathVarRange = trimmed.range(of: "$PATH", range: restRange)
+                            ?? trimmed.range(of: "${PATH}", range: restRange) {
                             if tokenRange.lowerBound < pathVarRange.lowerBound {
                                 return true
                             }
@@ -846,6 +1047,27 @@ public final class ClaudeAccountService: Sendable {
         }
 
         return false
+    }
+
+    private static func resolveOfficialClaudeForDefaultProfile(
+        realClaudeURL: URL?,
+        paths: ClaudeAccountPaths,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL? {
+        let excludedTargets = Set(
+            [paths.shimURL, paths.defaultManagerURL].map(canonicalPath)
+        )
+        if let realClaudeURL, !excludedTargets.contains(canonicalPath(realClaudeURL)) {
+            return realClaudeURL
+        }
+        return resolveRealClaudeExecutable(
+            configured: nil,
+            paths: paths,
+            managerURL: nil,
+            environment: environment,
+            homeDirectory: homeDirectory
+        )
     }
 
     private static func resolveRealClaudeExecutable(
@@ -887,6 +1109,21 @@ public final class ClaudeAccountService: Sendable {
                 if isValidRealClaude(candidate) {
                     return candidate
                 }
+            }
+        }
+
+        let localBinCandidate = homeDirectory.appendingPathComponent(".local/bin/claude", isDirectory: false)
+        if isValidRealClaude(localBinCandidate) {
+            return localBinCandidate
+        }
+
+        if canonicalPath(homeDirectory) == canonicalPath(FileManager.default.homeDirectoryForCurrentUser) {
+            let systemFallbacks = [
+                URL(fileURLWithPath: "/opt/homebrew/bin/claude", isDirectory: false),
+                URL(fileURLWithPath: "/usr/local/bin/claude", isDirectory: false)
+            ]
+            for candidate in systemFallbacks where isValidRealClaude(candidate) {
+                return candidate
             }
         }
 

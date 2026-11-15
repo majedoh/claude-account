@@ -5,6 +5,11 @@ public enum ProfileAuthKind: String, Codable, Sendable, Equatable {
     case unsupportedApi
 }
 
+public enum ProfileStorageKind: String, Codable, Sendable, Equatable {
+    case systemDefault
+    case managed
+}
+
 public enum AccountVerificationState: Sendable, Equatable {
     case unverified
     case checking
@@ -19,7 +24,198 @@ public enum AccountVerificationState: Sendable, Equatable {
     case failed(message: String, checkedAt: Date)
 }
 
+public struct CachedProfileIdentity: Codable, Sendable, Equatable {
+    public let loggedIn: Bool
+    public let email: String?
+    public let planTier: String?
+    public let orgName: String?
+    public let authMethod: String?
+    public let checkedAt: Date
+
+    public init(
+        loggedIn: Bool,
+        email: String?,
+        planTier: String?,
+        orgName: String?,
+        authMethod: String?,
+        checkedAt: Date
+    ) {
+        self.loggedIn = loggedIn
+        self.email = email
+        self.planTier = planTier
+        self.orgName = orgName
+        self.authMethod = authMethod
+        self.checkedAt = checkedAt
+    }
+
+    public var toVerificationState: AccountVerificationState {
+        .verified(
+            loggedIn: loggedIn,
+            email: email,
+            planTier: planTier,
+            orgName: orgName,
+            authMethod: authMethod,
+            checkedAt: checkedAt
+        )
+    }
+
+    public static func from(_ state: AccountVerificationState) -> CachedProfileIdentity? {
+        guard case let .verified(loggedIn, email, planTier, orgName, authMethod, checkedAt) = state else {
+            return nil
+        }
+        return CachedProfileIdentity(
+            loggedIn: loggedIn,
+            email: email,
+            planTier: planTier,
+            orgName: orgName,
+            authMethod: authMethod,
+            checkedAt: checkedAt
+        )
+    }
+
+    public static func formatPlanTier(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        switch trimmed.lowercased() {
+        case "max_20x":
+            return "Max 20×"
+        case "max_5x":
+            return "Max 5×"
+        case "max":
+            return "Max"
+        case "pro":
+            return "Pro"
+        case "ultra":
+            return "Ultra"
+        case "team":
+            return "Team"
+        case "enterprise":
+            return "Enterprise"
+        case "free":
+            return "Free"
+        default:
+            let cleaned = trimmed
+                .replacingOccurrences(of: "_", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return nil }
+            return cleaned.capitalized
+        }
+    }
+}
+
+public enum UsageLoadLevel: String, Codable, Sendable, Equatable {
+    case fresh
+    case light
+    case moderate
+    case heavy
+}
+
+public struct AccountUsageSummary: Codable, Sendable, Equatable {
+    public let turns5h: Int
+    public let tokens5h: Int
+    public let turns24h: Int
+    public let tokens24h: Int
+    public let totalHistoricalMessages: Int
+    public let windowResetAt: Date?
+    public let lastActiveAt: Date?
+    public let loadFraction: Double
+    public let loadLevel: UsageLoadLevel
+    public let computedAt: Date
+
+    public init(
+        turns5h: Int,
+        tokens5h: Int,
+        turns24h: Int,
+        tokens24h: Int,
+        totalHistoricalMessages: Int,
+        windowResetAt: Date?,
+        lastActiveAt: Date?,
+        loadFraction: Double,
+        loadLevel: UsageLoadLevel,
+        computedAt: Date = Date()
+    ) {
+        self.turns5h = turns5h
+        self.tokens5h = tokens5h
+        self.turns24h = turns24h
+        self.tokens24h = tokens24h
+        self.totalHistoricalMessages = totalHistoricalMessages
+        self.windowResetAt = windowResetAt
+        self.lastActiveAt = lastActiveAt
+        self.loadFraction = loadFraction
+        self.loadLevel = loadLevel
+        self.computedAt = computedAt
+    }
+
+    public static func formatCompactCount(_ value: Int) -> String {
+        let clamped = max(0, value)
+        if clamped < 1_000 {
+            return "\(clamped)"
+        }
+        if clamped < 1_000_000 {
+            return formatScaledCount(clamped, divisor: 1_000.0, suffix: "K")
+        }
+        if clamped < 1_000_000_000 {
+            return formatScaledCount(clamped, divisor: 1_000_000.0, suffix: "M")
+        }
+        return formatScaledCount(clamped, divisor: 1_000_000_000.0, suffix: "B")
+    }
+
+    private static func formatScaledCount(_ value: Int, divisor: Double, suffix: String) -> String {
+        let scaled = Double(value) / divisor
+        let rounded = (scaled * 10.0).rounded() / 10.0
+        var formatted = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), rounded)
+        if formatted.hasSuffix(".0") {
+            formatted.removeLast(2)
+        }
+        return formatted + suffix
+    }
+
+    public var compact5hSummary: String {
+        if turns5h == 0 {
+            return "Ready · 0 turns (5h)"
+        }
+        let unit = turns5h == 1 ? "turn" : "turns"
+        return "\(turns5h) \(unit) · \(Self.formatCompactCount(tokens5h)) tok (5h)"
+    }
+
+    public func resetCountdownText(now: Date = Date()) -> String? {
+        guard let windowResetAt, windowResetAt > now else {
+            return nil
+        }
+        let remaining = windowResetAt.timeIntervalSince(now)
+        if remaining < 60 {
+            return "resets in <1m"
+        }
+        let totalMinutes = Int(remaining / 60)
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
+        if hours > 0 {
+            return "resets in \(hours)h \(minutes)m"
+        }
+        return "resets in \(minutes)m"
+    }
+
+    public func detailedTooltip(now: Date = Date()) -> String {
+        let turn5Unit = turns5h == 1 ? "turn" : "turns"
+        var line5h = "5h window: \(turns5h) \(turn5Unit), \(Self.formatCompactCount(tokens5h)) tokens"
+        if let countdown = resetCountdownText(now: now) {
+            line5h += " (\(countdown))"
+        }
+        let turn24Unit = turns24h == 1 ? "turn" : "turns"
+        return [
+            line5h,
+            "24h window: \(turns24h) \(turn24Unit), \(Self.formatCompactCount(tokens24h)) tokens",
+            "All-time messages: \(Self.formatCompactCount(totalHistoricalMessages))",
+            "Offline local transcript estimate"
+        ].joined(separator: "\n")
+    }
+}
+
 public struct AccountProfile: Identifiable, Hashable, Sendable, Codable {
+    public static let systemDefaultName = "Default"
+
     public var id: String { name }
     public let name: String
     public let configDir: URL
@@ -27,6 +223,15 @@ public struct AccountProfile: Identifiable, Hashable, Sendable, Codable {
     public let isActive: Bool
     public let index: Int
     public let authKind: ProfileAuthKind
+    public let storageKind: ProfileStorageKind
+
+    public var isSystemDefault: Bool {
+        storageKind == .systemDefault
+    }
+
+    public var displayTitle: String {
+        isSystemDefault ? "Default (~/.claude)" : name
+    }
 
     public init(
         name: String,
@@ -34,7 +239,8 @@ public struct AccountProfile: Identifiable, Hashable, Sendable, Codable {
         createdAt: Date?,
         isActive: Bool,
         index: Int,
-        authKind: ProfileAuthKind = .oauth
+        authKind: ProfileAuthKind = .oauth,
+        storageKind: ProfileStorageKind = .managed
     ) {
         self.name = name
         self.configDir = configDir
@@ -42,6 +248,7 @@ public struct AccountProfile: Identifiable, Hashable, Sendable, Codable {
         self.isActive = isActive
         self.index = index
         self.authKind = authKind
+        self.storageKind = storageKind
     }
 }
 

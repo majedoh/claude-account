@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import SwiftUI
 
 @main
 public enum ClaudeAccountBarEntryPoint {
@@ -8,98 +7,140 @@ public enum ClaudeAccountBarEntryPoint {
     public static func main() {
         let arguments = CommandLine.arguments
         if arguments.contains("--version") {
-            print("ClaudeAccountBar 1.0.0")
+            print("ClaudeAccountBar 1.2.0")
             exit(0)
         }
 
-        if arguments.contains("--self-test-exit") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                exit(0)
-            }
-        }
+        let isSelfTestExit = arguments.contains("--self-test-exit")
+        let isLaunchedAtLogin = arguments.contains("--launched-at-login")
 
-        ClaudeAccountBarApp.main()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        let delegate = ClaudeAccountBarAppDelegate(
+            isSelfTestExit: isSelfTestExit,
+            isLaunchedAtLogin: isLaunchedAtLogin
+        )
+        app.delegate = delegate
+
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 }
 
 @MainActor
-struct ClaudeAccountBarApp: App {
-    @State private var settings: AppSettings
-    @State private var viewModel: AppViewModel
+public final class ClaudeAccountBarAppDelegate: NSObject, NSApplicationDelegate {
+    private let isSelfTestExit: Bool
+    private let isLaunchedAtLogin: Bool
 
-    init() {
+    private var settings: AppSettings?
+    private var viewModel: AppViewModel?
+    private var statusBarController: StatusBarController?
+    private var settingsWindowController: SettingsWindowController?
+    private var addAccountWindowController: AddAccountWindowController?
+    private var removeProfileWindowController: RemoveProfileWindowController?
+
+    public init(isSelfTestExit: Bool, isLaunchedAtLogin: Bool) {
+        self.isSelfTestExit = isSelfTestExit
+        self.isLaunchedAtLogin = isLaunchedAtLogin
+        super.init()
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        installMinimalResponderMainMenu()
+
         let settings = AppSettings()
         let viewModel = AppViewModel(settings: settings)
-        _settings = State(initialValue: settings)
-        _viewModel = State(initialValue: viewModel)
+        let statusBarController = StatusBarController(viewModel: viewModel, settings: settings)
+        let settingsWindowController = SettingsWindowController(viewModel: viewModel, settings: settings)
+        let addAccountWindowController = AddAccountWindowController(viewModel: viewModel, settings: settings)
+        let removeProfileWindowController = RemoveProfileWindowController(viewModel: viewModel)
 
-        Task { @MainActor in
-            if Bundle.main.bundleURL.pathExtension != "app" {
-                NSApplication.shared.setActivationPolicy(.accessory)
+        viewModel.onRequestClosePopover = { [weak statusBarController] in
+            statusBarController?.closePopover()
+        }
+        viewModel.onRequestShowPopover = { [weak statusBarController] in
+            statusBarController?.showPopover()
+        }
+        viewModel.activeScreenProvider = { [weak statusBarController] in
+            statusBarController?.currentScreen
+        }
+        viewModel.onRequestOpenSettings = { [weak settingsWindowController, weak statusBarController] in
+            settingsWindowController?.show(activeScreen: statusBarController?.currentScreen)
+        }
+        viewModel.onRequestOpenAddAccount = { [weak addAccountWindowController, weak statusBarController] in
+            addAccountWindowController?.show(activeScreen: statusBarController?.currentScreen)
+        }
+        viewModel.onRequestOpenRemoveProfile = { [weak removeProfileWindowController, weak statusBarController] profile in
+            removeProfileWindowController?.show(profile: profile, activeScreen: statusBarController?.currentScreen)
+        }
+
+        self.settings = settings
+        self.viewModel = viewModel
+        self.statusBarController = statusBarController
+        self.settingsWindowController = settingsWindowController
+        self.addAccountWindowController = addAccountWindowController
+        self.removeProfileWindowController = removeProfileWindowController
+
+        viewModel.start()
+
+        if isSelfTestExit {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                NSApp.terminate(nil)
             }
-            viewModel.start()
+            return
+        }
+
+        if !isLaunchedAtLogin {
+            DispatchQueue.main.async { [weak self] in
+                self?.statusBarController?.showPopover()
+            }
         }
     }
 
-    var body: some Scene {
-        MenuBarExtra(
-            isInserted: Binding(
-                get: { settings.menuBarStyleMode == .window },
-                set: { isWindow in
-                    settings.menuBarStyleMode = isWindow ? .window : .menu
-                }
-            )
-        ) {
-            MenuPopoverView(viewModel: viewModel, settings: settings)
-        } label: {
-            MenuBarStatusLabel(
-                snapshot: viewModel.snapshot,
-                badgeMode: settings.badgeMode
-            )
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !isSelfTestExit {
+            statusBarController?.showPopover()
         }
-        .menuBarExtraStyle(.window)
-
-        MenuBarExtra(
-            isInserted: Binding(
-                get: { settings.menuBarStyleMode == .menu },
-                set: { isMenu in
-                    settings.menuBarStyleMode = isMenu ? .menu : .window
-                }
-            )
-        ) {
-            MenuBarClassicMenuContent(viewModel: viewModel, settings: settings)
-        } label: {
-            MenuBarStatusLabel(
-                snapshot: viewModel.snapshot,
-                badgeMode: settings.badgeMode
-            )
-        }
-        .menuBarExtraStyle(.menu)
-
-        Settings {
-            SettingsView(viewModel: viewModel, settings: settings)
-        }
+        return true
     }
-}
 
-private struct MenuBarStatusLabel: View {
-    let snapshot: AccountSnapshot
-    let badgeMode: MenuBarBadgeMode
+    public func applicationWillTerminate(_ notification: Notification) {
+        statusBarController?.invalidate()
+    }
 
-    var body: some View {
-        switch badgeMode {
-        case .profileName:
-            Label(snapshot.activeProfile?.name ?? "None", systemImage: "terminal.fill")
-                .labelStyle(.titleAndIcon)
-        case .numberOnly:
-            Label(
-                snapshot.activeProfile.map { "\($0.index)" } ?? "–",
-                systemImage: "terminal.fill"
+    private func installMinimalResponderMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appSubmenu = NSMenu()
+        appSubmenu.addItem(
+            NSMenuItem(
+                title: "Quit ClaudeAccountBar",
+                action: #selector(NSApplication.terminate(_:)),
+                keyEquivalent: "q"
             )
-            .labelStyle(.titleAndIcon)
-        case .iconOnly:
-            Label("ClaudeAccountBar", systemImage: "terminal.fill")
-                .labelStyle(.iconOnly)
-        }
+        )
+        appMenuItem.submenu = appSubmenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editSubmenu = NSMenu(title: "Edit")
+        editSubmenu.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editSubmenu.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editSubmenu.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        editSubmenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenuItem.submenu = editSubmenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowSubmenu = NSMenu(title: "Window")
+        windowSubmenu.addItem(NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        windowMenuItem.submenu = windowSubmenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 }

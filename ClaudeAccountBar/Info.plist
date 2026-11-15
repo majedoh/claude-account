@@ -8,6 +8,8 @@
 	<string>ClaudeAccountBar</string>
 	<key>CFBundleExecutable</key>
 	<string>ClaudeAccountBar</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.claudeaccountbar.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -17,16 +19,20 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>3</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>LSMultipleInstancesProhibited</key>
+	<true/>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>ClaudeAccountBar uses Apple Events to automate Terminal or iTerm2 when running interactive claude account add logins and launching Claude Code sessions.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
 </dict>
 </plist>

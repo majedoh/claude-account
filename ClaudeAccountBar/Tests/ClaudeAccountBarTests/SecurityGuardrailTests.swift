@@ -18,18 +18,22 @@ final class SecurityGuardrailTests: XCTestCase {
         )
 
         let forbiddenPatterns = [
-            "import Security",
+            // Network imports and APIs
             "import Network",
             "URLSession",
             "URLRequest",
             "NWConnection",
             "NWPathMonitor",
+            "api.anthropic.com",
+            // Keychain and credential APIs / filenames
+            "import Security",
             "SecItem",
             "SecKeychain",
             "/usr/bin/security",
             "Claude Code-credentials",
-            "api.anthropic.com",
+            ".credentials.json",
             "sk-ant-oat",
+            // Shell interpreter flags
             "sh -c",
             "zsh -c",
             "bash -c"
@@ -52,6 +56,13 @@ final class SecurityGuardrailTests: XCTestCase {
         }
 
         XCTAssertFalse(swiftFiles.isEmpty, "Expected at least one .swift file under \(sourcesRoot.path)")
+        let scannedRelativePaths = Set(
+            swiftFiles.map { $0.path.replacingOccurrences(of: packageRootURL.path + "/", with: "") }
+        )
+        XCTAssertTrue(
+            scannedRelativePaths.contains("Sources/ClaudeAccountBar/Services/LocalUsageService.swift"),
+            "Expected LocalUsageService.swift to be scanned by security guardrails"
+        )
 
         for fileURL in swiftFiles.sorted(by: { $0.path < $1.path }) {
             let sourceText = try String(contentsOf: fileURL, encoding: .utf8)
@@ -91,5 +102,26 @@ final class SecurityGuardrailTests: XCTestCase {
         }
 
         XCTAssertEqual(infoPlist["LSUIElement"] as? Bool, true)
+    }
+
+    func testInfoPlistConfiguresWave2BundleSecurityMetadata() throws {
+        let infoPlistURL = packageRootURL.appendingPathComponent("Info.plist")
+        let data = try Data(contentsOf: infoPlistURL)
+        let rawPlist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+
+        guard let infoPlist = rawPlist as? [String: Any] else {
+            XCTFail("Expected dictionary root in Info.plist")
+            return
+        }
+
+        XCTAssertEqual(infoPlist["LSUIElement"] as? Bool, true)
+        XCTAssertEqual(infoPlist["LSMultipleInstancesProhibited"] as? Bool, true)
+        XCTAssertEqual(infoPlist["CFBundleIconFile"] as? String, "AppIcon")
+        XCTAssertEqual(infoPlist["CFBundleShortVersionString"] as? String, "1.2.0")
+        XCTAssertEqual(infoPlist["CFBundleVersion"] as? String, "3")
+        XCTAssertEqual(infoPlist["CFBundleIdentifier"] as? String, "com.claudeaccountbar.app")
+        XCTAssertEqual(infoPlist["CFBundleExecutable"] as? String, "ClaudeAccountBar")
+        XCTAssertEqual(infoPlist["NSPrincipalClass"] as? String, "NSApplication")
+        XCTAssertEqual(infoPlist["NSHighResolutionCapable"] as? Bool, true)
     }
 }

@@ -47,9 +47,10 @@ public final class SwitchHUDController {
 
     public func show(
         message: String,
-        subtitle: String? = "Applies to newly opened Claude sessions"
+        subtitle: String? = "Applies to newly opened Claude sessions",
+        screen: NSScreen? = nil
     ) {
-        guard let screen = targetScreen() else { return }
+        guard let resolvedScreen = targetScreen(preferred: screen) else { return }
 
         showGeneration &+= 1
         let currentGeneration = showGeneration
@@ -61,7 +62,7 @@ public final class SwitchHUDController {
         hostingView.layoutSubtreeIfNeeded()
 
         let targetSize = hostingView.fittingSize
-        let visibleFrame = screen.visibleFrame
+        let visibleFrame = resolvedScreen.visibleFrame
         let originX = floor(visibleFrame.midX - targetSize.width / 2.0)
         let originY = floor(visibleFrame.maxY - targetSize.height - 24.0)
         let frame = NSRect(origin: NSPoint(x: originX, y: originY), size: targetSize)
@@ -158,7 +159,10 @@ public final class SwitchHUDController {
         return (panel, hostingView)
     }
 
-    private func targetScreen() -> NSScreen? {
+    private func targetScreen(preferred: NSScreen?) -> NSScreen? {
+        if let preferred {
+            return preferred
+        }
         let mouseLocation = NSEvent.mouseLocation
         return NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
             ?? NSScreen.main

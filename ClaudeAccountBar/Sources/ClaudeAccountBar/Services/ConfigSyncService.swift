@@ -5,6 +5,7 @@ public enum ConfigSyncItem: String, CaseIterable, Sendable, Identifiable {
     case settingsJSON = "settings.json"
     case commands = "commands"
     case agents = "agents"
+    case skills = "skills"
 
     public var id: String { rawValue }
 
@@ -18,6 +19,17 @@ public enum ConfigSyncItem: String, CaseIterable, Sendable, Identifiable {
             return "commands/"
         case .agents:
             return "agents/"
+        case .skills:
+            return "skills/"
+        }
+    }
+
+    public var isDirectory: Bool {
+        switch self {
+        case .claudeMD, .settingsJSON:
+            return false
+        case .commands, .agents, .skills:
+            return true
         }
     }
 }

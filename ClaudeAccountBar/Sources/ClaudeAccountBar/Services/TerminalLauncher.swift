@@ -13,14 +13,45 @@ public struct AddAccountOptions: Sendable, Equatable {
     }
 }
 
+public struct ClaudeLaunchConfiguration: Sendable, Equatable {
+    public var workingDirectory: URL?
+    public var dangerouslySkipPermissions: Bool
+    public var continueLastSession: Bool
+    public var additionalFlags: [String]
+    public var targetKind: ProfileStorageKind
+    public var realClaudeURL: URL?
+
+    public init(
+        workingDirectory: URL? = nil,
+        dangerouslySkipPermissions: Bool = false,
+        continueLastSession: Bool = false,
+        additionalFlags: [String] = [],
+        targetKind: ProfileStorageKind = .managed,
+        realClaudeURL: URL? = nil
+    ) {
+        self.workingDirectory = workingDirectory
+        self.dangerouslySkipPermissions = dangerouslySkipPermissions
+        self.continueLastSession = continueLastSession
+        self.additionalFlags = additionalFlags
+        self.targetKind = targetKind
+        self.realClaudeURL = realClaudeURL
+    }
+}
+
 public enum TerminalLaunchError: Error, LocalizedError, Sendable, Equatable {
     case invalidEmail(String)
+    case invalidFlag(String)
+    case workingDirectoryNotFound(String)
     case terminalLaunchFailed(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidEmail(let value):
             return "Invalid email address '\(value)'. Email addresses cannot contain spaces, control characters, or shell metacharacters."
+        case .invalidFlag(let flag):
+            return "Invalid Claude CLI flag '\(flag)'. Only ASCII letters, numbers, and . _ = : / @ - characters are allowed."
+        case .workingDirectoryNotFound(let path):
+            return "Working directory does not exist or is not a folder: \(path)"
         case .terminalLaunchFailed(let reason):
             return "Failed to launch terminal: \(reason)"
         }
@@ -42,6 +73,96 @@ public struct TerminalLauncher: Sendable {
         terminal.bundleIdentifiers.contains { bundleID in
             NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) != nil
         }
+    }
+
+    public static func parseAdditionalFlags(_ raw: String) throws -> [String] {
+        guard raw.rangeOfCharacter(from: .newlines) == nil else {
+            throw TerminalLaunchError.invalidFlag(raw)
+        }
+        for scalar in raw.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar) && scalar.value != 0x09 {
+                throw TerminalLaunchError.invalidFlag(raw)
+            }
+        }
+
+        let tokens = raw
+            .split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .map(String.init)
+
+        for token in tokens {
+            try validateFlagToken(token)
+        }
+        return tokens
+    }
+
+    public static func buildClaudeCommandLine(
+        paths: ClaudeAccountPaths,
+        isShimInPath: Bool,
+        configuration: ClaudeLaunchConfiguration
+    ) throws -> String {
+        try validateWorkingDirectory(configuration.workingDirectory)
+        let validatedFlags = try validatedClaudeArguments(configuration: configuration)
+
+        if configuration.targetKind == .systemDefault {
+            let claudeURL = try validateRealClaudeExecutable(configuration.realClaudeURL)
+            var prefix = "unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR; "
+            if let workingDirectory = configuration.workingDirectory {
+                prefix += "cd \(posixSingleQuote(workingDirectory.path)) && "
+            }
+            let commandTokens = [posixSingleQuote(claudeURL.path)] + validatedFlags
+            return prefix + commandTokens.joined(separator: " ")
+        }
+
+        try validateExecutablePath(paths.shimURL.path)
+
+        var prefix = ""
+        if !isShimInPath {
+            prefix += "export PATH=\(posixSingleQuote(paths.shimDirURL.path)):\"$PATH\"; "
+        }
+        if let workingDirectory = configuration.workingDirectory {
+            prefix += "cd \(posixSingleQuote(workingDirectory.path)) && "
+        }
+
+        let commandTokens = [posixSingleQuote(paths.shimURL.path)] + validatedFlags
+        return prefix + commandTokens.joined(separator: " ")
+    }
+
+    public static func buildGhosttyArguments(
+        paths: ClaudeAccountPaths,
+        configuration: ClaudeLaunchConfiguration
+    ) throws -> [String] {
+        try validateWorkingDirectory(configuration.workingDirectory)
+        let validatedFlags = try validatedClaudeArguments(configuration: configuration)
+
+        if configuration.targetKind == .systemDefault {
+            let claudeURL = try validateRealClaudeExecutable(configuration.realClaudeURL)
+            var arguments: [String] = []
+            if let workingDirectory = configuration.workingDirectory {
+                arguments.append("--working-directory=\(workingDirectory.path)")
+            }
+            arguments.append(contentsOf: [
+                "-e",
+                "/usr/bin/env",
+                "-u",
+                "CLAUDE_CONFIG_DIR",
+                "-u",
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                claudeURL.path
+            ])
+            arguments.append(contentsOf: validatedFlags)
+            return arguments
+        }
+
+        try validateExecutablePath(paths.shimURL.path)
+
+        var arguments: [String] = []
+        if let workingDirectory = configuration.workingDirectory {
+            arguments.append("--working-directory=\(workingDirectory.path)")
+        }
+        arguments.append("-e")
+        arguments.append(paths.shimURL.path)
+        arguments.append(contentsOf: validatedFlags)
+        return arguments
     }
 
     public func launchAddAccount(
@@ -72,9 +193,33 @@ public struct TerminalLauncher: Sendable {
     public func launchClaudeSession(
         terminal: PreferredTerminal,
         paths: ClaudeAccountPaths,
-        isShimInPath _: Bool
+        isShimInPath: Bool,
+        configuration: ClaudeLaunchConfiguration = ClaudeLaunchConfiguration()
     ) async throws {
-        try await launch(executablePath: paths.shimURL.path, arguments: [], terminal: terminal)
+        let commandLine = try Self.buildClaudeCommandLine(
+            paths: paths,
+            isShimInPath: isShimInPath,
+            configuration: configuration
+        )
+        let ghosttyArguments = try Self.buildGhosttyArguments(
+            paths: paths,
+            configuration: configuration
+        )
+
+        let resolvedTerminal = isInstalled(terminal) ? terminal : .terminalApp
+        switch resolvedTerminal {
+        case .terminalApp:
+            try await launchInTerminalApp(commandLine: commandLine)
+        case .iterm2:
+            try await launchInITerm2(commandLine: commandLine)
+        case .ghostty:
+            try await runLauncherCommand(
+                executableURL: URL(fileURLWithPath: "/usr/bin/open"),
+                arguments: ["-na", "Ghostty", "--args"] + ghosttyArguments
+            )
+        case .warp:
+            try await launchInWarp(commandLine: commandLine)
+        }
     }
 
     private func resolveAddAccountExecutable(paths: ClaudeAccountPaths, isShimInPath: Bool) -> String {
@@ -96,66 +241,74 @@ public struct TerminalLauncher: Sendable {
         try Self.validateExecutablePath(executablePath)
 
         let resolvedTerminal = isInstalled(terminal) ? terminal : .terminalApp
+        let commandLine = Self.buildPOSIXCommandLine(executablePath: executablePath, arguments: arguments)
+
         switch resolvedTerminal {
         case .terminalApp:
-            let commandLine = Self.buildPOSIXCommandLine(executablePath: executablePath, arguments: arguments)
-            let escaped = Self.escapeForAppleScriptString(commandLine)
-            let script = """
-            tell application "Terminal"
-                do script "\(escaped)"
-                activate
-            end tell
-            """
-            try await runLauncherCommand(
-                executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
-                arguments: ["-e", script]
-            )
-
+            try await launchInTerminalApp(commandLine: commandLine)
         case .iterm2:
-            let commandLine = Self.buildPOSIXCommandLine(executablePath: executablePath, arguments: arguments)
-            let escaped = Self.escapeForAppleScriptString(commandLine)
-            let script = """
-            tell application id "com.googlecode.iterm2"
-                activate
-                if (count of windows) = 0 then
-                    set targetWindow to (create window with default profile)
-                    tell current session of targetWindow
-                        write text "\(escaped)"
-                    end tell
-                else
-                    tell current window
-                        set targetTab to (create tab with default profile)
-                        tell current session of targetTab
-                            write text "\(escaped)"
-                        end tell
-                    end tell
-                end if
-            end tell
-            """
-            try await runLauncherCommand(
-                executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
-                arguments: ["-e", script]
-            )
-
+            try await launchInITerm2(commandLine: commandLine)
         case .ghostty:
             let openArgs = ["-na", "Ghostty", "--args", "-e", executablePath] + arguments
             try await runLauncherCommand(
                 executableURL: URL(fileURLWithPath: "/usr/bin/open"),
                 arguments: openArgs
             )
-
         case .warp:
-            let commandLine = Self.buildPOSIXCommandLine(executablePath: executablePath, arguments: arguments)
-            let scriptURL = try writeWarpCommandScript(commandLine: commandLine)
-            do {
-                try await runLauncherCommand(
-                    executableURL: URL(fileURLWithPath: "/usr/bin/open"),
-                    arguments: ["-a", "Warp", scriptURL.path]
-                )
-            } catch {
-                try? FileManager.default.removeItem(at: scriptURL)
-                throw error
-            }
+            try await launchInWarp(commandLine: commandLine)
+        }
+    }
+
+    private func launchInTerminalApp(commandLine: String) async throws {
+        let escaped = Self.escapeForAppleScriptString(commandLine)
+        let script = """
+        tell application "Terminal"
+            do script "\(escaped)"
+            activate
+        end tell
+        """
+        try await runLauncherCommand(
+            executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
+            arguments: ["-e", script]
+        )
+    }
+
+    private func launchInITerm2(commandLine: String) async throws {
+        let escaped = Self.escapeForAppleScriptString(commandLine)
+        let script = """
+        tell application id "com.googlecode.iterm2"
+            activate
+            if (count of windows) = 0 then
+                set targetWindow to (create window with default profile)
+                tell current session of targetWindow
+                    write text "\(escaped)"
+                end tell
+            else
+                tell current window
+                    set targetTab to (create tab with default profile)
+                    tell current session of targetTab
+                        write text "\(escaped)"
+                    end tell
+                end tell
+            end if
+        end tell
+        """
+        try await runLauncherCommand(
+            executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
+            arguments: ["-e", script]
+        )
+    }
+
+    private func launchInWarp(commandLine: String) async throws {
+        let scriptURL = try writeWarpCommandScript(commandLine: commandLine)
+        do {
+            try await runLauncherCommand(
+                executableURL: URL(fileURLWithPath: "/usr/bin/open"),
+                arguments: ["-a", "Warp", scriptURL.path]
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: scriptURL)
+            throw error
         }
     }
 
@@ -207,6 +360,55 @@ public struct TerminalLauncher: Sendable {
         return scriptURL
     }
 
+    private static func validateWorkingDirectory(_ workingDirectory: URL?) throws {
+        guard let workingDirectory else { return }
+        guard workingDirectory.path.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw TerminalLaunchError.workingDirectoryNotFound(workingDirectory.path)
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: workingDirectory.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw TerminalLaunchError.workingDirectoryNotFound(workingDirectory.path)
+        }
+    }
+
+    private static func validatedClaudeArguments(configuration: ClaudeLaunchConfiguration) throws -> [String] {
+        var flags: [String] = []
+        if configuration.dangerouslySkipPermissions {
+            flags.append("--dangerously-skip-permissions")
+        }
+        if configuration.continueLastSession {
+            flags.append("--continue")
+        }
+        for flag in configuration.additionalFlags {
+            try validateFlagToken(flag)
+            flags.append(flag)
+        }
+        return flags
+    }
+
+    private static func validateFlagToken(_ token: String) throws {
+        guard !token.isEmpty else {
+            throw TerminalLaunchError.invalidFlag(token)
+        }
+        for scalar in token.unicodeScalars {
+            let value = scalar.value
+            let isAllowed = (0x30...0x39).contains(value)
+                || (0x41...0x5A).contains(value)
+                || (0x61...0x7A).contains(value)
+                || value == 0x2E // .
+                || value == 0x5F // _
+                || value == 0x3D // =
+                || value == 0x3A // :
+                || value == 0x2F // /
+                || value == 0x40 // @
+                || value == 0x2D // -
+            if !isAllowed {
+                throw TerminalLaunchError.invalidFlag(token)
+            }
+        }
+    }
+
     private static func validateEmail(_ rawEmail: String?) throws -> String? {
         guard let rawEmail, !rawEmail.isEmpty else {
             return nil
@@ -229,6 +431,20 @@ public struct TerminalLauncher: Sendable {
         else {
             throw TerminalLaunchError.terminalLaunchFailed("Executable path contains invalid control characters.")
         }
+    }
+
+    private static func validateRealClaudeExecutable(_ url: URL?) throws -> URL {
+        guard let url else {
+            throw TerminalLaunchError.terminalLaunchFailed("Could not find official Claude Code executable.")
+        }
+        try validateExecutablePath(url.path)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue,
+              FileManager.default.isExecutableFile(atPath: url.path) else {
+            throw TerminalLaunchError.terminalLaunchFailed("Could not find official Claude Code executable.")
+        }
+        return url
     }
 
     private static func buildPOSIXCommandLine(executablePath: String, arguments: [String]) -> String {

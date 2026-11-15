@@ -33,6 +33,7 @@ public struct SubprocessCommand: Sendable, Equatable {
     public let executableURL: URL
     public let arguments: [String]
     public let environmentOverrides: [String: String]
+    public let removedEnvironmentKeys: Set<String>
     public let preserveAuthEnvironment: Bool
     public let currentDirectoryURL: URL?
     public let timeout: Duration
@@ -41,6 +42,7 @@ public struct SubprocessCommand: Sendable, Equatable {
         executableURL: URL,
         arguments: [String] = [],
         environmentOverrides: [String: String] = [:],
+        removedEnvironmentKeys: Set<String> = [],
         preserveAuthEnvironment: Bool = false,
         currentDirectoryURL: URL? = nil,
         timeout: Duration = .seconds(5)
@@ -48,6 +50,7 @@ public struct SubprocessCommand: Sendable, Equatable {
         self.executableURL = executableURL
         self.arguments = arguments
         self.environmentOverrides = environmentOverrides
+        self.removedEnvironmentKeys = removedEnvironmentKeys
         self.preserveAuthEnvironment = preserveAuthEnvironment
         self.currentDirectoryURL = currentDirectoryURL
         self.timeout = timeout
@@ -93,11 +96,15 @@ public struct SubprocessRunner: SubprocessRunning, Sendable {
     public static func buildEnvironment(
         base: [String: String] = ProcessInfo.processInfo.environment,
         overrides: [String: String] = [:],
+        removedKeys: Set<String> = [],
         preserveAuthEnvironment: Bool = false
     ) -> [String: String] {
         var environment = base
         for (key, value) in overrides {
             environment[key] = value
+        }
+        for key in removedKeys {
+            environment.removeValue(forKey: key)
         }
         if preserveAuthEnvironment {
             environment["CLAUDE_ACCOUNT_PRESERVE_AUTH_ENV"] = "1"
@@ -128,6 +135,7 @@ public struct SubprocessRunner: SubprocessRunning, Sendable {
         process.arguments = command.arguments
         process.environment = Self.buildEnvironment(
             overrides: command.environmentOverrides,
+            removedKeys: command.removedEnvironmentKeys,
             preserveAuthEnvironment: command.preserveAuthEnvironment
         )
         process.currentDirectoryURL = command.currentDirectoryURL

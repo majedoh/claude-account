@@ -1,18 +1,21 @@
 import AppKit
 import SwiftUI
 
-/// Primary popover UI for `.window` menu bar style.
+private enum PopoverPage: Equatable {
+    case roster
+    case addAccount
+    case removeProfile(AccountProfile)
+}
+
+/// Primary 3-zone card popover UI for `.window` menu bar style.
 public struct MenuPopoverView: View {
     @Bindable public var viewModel: AppViewModel
     @Bindable public var settings: AppSettings
 
-    @Environment(\.openSettings) private var openSettings
     @FocusState private var isListFocused: Bool
 
-    @State private var isHealthExpanded = false
+    @State private var currentPage: PopoverPage = .roster
     @State private var selectedProfileIndex: Int?
-    @State private var isShowingAddAccount = false
-    @State private var profilePendingRemoval: AccountProfile?
 
     public init(viewModel: AppViewModel, settings: AppSettings) {
         self.viewModel = viewModel
@@ -20,192 +23,240 @@ public struct MenuPopoverView: View {
     }
 
     public var body: some View {
-        ZStack {
-            mainContent
-                .opacity(isOverlayPresented ? 0.15 : 1.0)
-                .allowsHitTesting(!isOverlayPresented)
-
-            if isShowingAddAccount {
+        Group {
+            switch currentPage {
+            case .roster:
+                rosterPage
+            case .addAccount:
                 AddAccountInlineView(
                     viewModel: viewModel,
                     settings: settings,
                     onClose: {
-                        isShowingAddAccount = false
+                        currentPage = .roster
                         isListFocused = true
+                        viewModel.onPopoverLayoutChanged?()
                     }
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.98)))
-            } else if let target = profilePendingRemoval {
+            case .removeProfile(let profile):
                 RemoveProfileInlineView(
-                    profile: target,
+                    profile: profile,
                     viewModel: viewModel,
                     onClose: {
-                        profilePendingRemoval = nil
+                        currentPage = .roster
                         isListFocused = true
+                        viewModel.onPopoverLayoutChanged?()
                     }
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }
-        .frame(width: 340)
-        .frame(minHeight: isOverlayPresented ? 330 : nil)
-        .background(.background)
-        .animation(.easeInOut(duration: 0.15), value: isOverlayPresented)
+        .frame(width: 384)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             syncInitialSelection()
-            isListFocused = !isOverlayPresented
+            isListFocused = (currentPage == .roster)
         }
         .onChange(of: viewModel.snapshot.profiles) { _, _ in
             syncInitialSelection()
+            viewModel.onPopoverLayoutChanged?()
+        }
+        .onChange(of: currentPage) { _, newPage in
+            isListFocused = (newPage == .roster)
+            viewModel.onPopoverLayoutChanged?()
         }
     }
 
-    private var isOverlayPresented: Bool {
-        isShowingAddAccount || profilePendingRemoval != nil
-    }
+    // MARK: - 3-Zone Card Roster Page
 
-    private var mainContent: some View {
+    private var rosterPage: some View {
         VStack(alignment: .leading, spacing: 0) {
-            headerSection
+            zone1Header
                 .padding(.horizontal, 14)
                 .padding(.top, 12)
-                .padding(.bottom, 10)
+                .padding(.bottom, 8)
 
-            if isHealthExpanded && !viewModel.snapshot.health.isHealthy {
-                healthDetailsSection
+            if !viewModel.snapshot.health.isHealthy {
+                healthAlertBanner
                     .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 8)
             }
 
             if let snapshotError = viewModel.snapshot.errorMessage, !snapshotError.isEmpty {
-                inlineBanner(text: snapshotError, isError: true, dismissible: false)
+                inlineToastBanner(text: snapshotError, isError: true, isSuccess: false, dismissible: false)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 8)
             }
 
             if let bannerError = viewModel.bannerError {
-                inlineBanner(text: bannerError, isError: true, dismissible: true)
+                inlineToastBanner(text: bannerError, isError: true, isSuccess: false, dismissible: true)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 8)
             } else if let bannerNotice = viewModel.bannerNotice {
-                inlineBanner(text: bannerNotice, isError: false, dismissible: true)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
+                inlineToastBanner(
+                    text: bannerNotice,
+                    isError: false,
+                    isSuccess: viewModel.bannerNoticeIsSuccess,
+                    dismissible: true
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             }
 
-            Divider()
-
-            profilesSection
-                .padding(.horizontal, 8)
-                .padding(.vertical, 8)
-
-            Divider()
-
-            footerSection
+            zone2AccountCards
                 .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+
+            zone3WorkspaceDock
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
         }
         .background(keyboardShortcutBridges)
     }
 
-    private var headerSection: some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(statusDotColor)
-                        .frame(width: 8, height: 8)
+    // MARK: - Zone 1: Minimal Airy Header
 
-                    Text(activeHeaderTitle)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                }
+    private var zone1Header: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Claude Accounts")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.primary)
 
-                Text("Applies to newly opened Claude sessions")
-                    .font(.system(size: 11))
+                Text("\(viewModel.snapshot.profiles.count)")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.primary.opacity(0.075), in: Capsule())
             }
 
             Spacer(minLength: 6)
 
-            if !viewModel.snapshot.health.isHealthy {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        isHealthExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10))
-                        Text("Health (\(viewModel.snapshot.health.issues.count))")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.orange.opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("Inspect setup health issues")
-            }
-
             Button {
-                Task { await viewModel.refresh() }
+                viewModel.clearBanners()
+                currentPage = .addAccount
             } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
+                HStack(spacing: 3.5) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("Add")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+                )
             }
             .buttonStyle(.plain)
-            .help("Refresh profiles")
+            .help("Add a new Claude account")
+
+            Button {
+                Task { await viewModel.refreshAllMetadata() }
+            } label: {
+                Group {
+                    if viewModel.isVerifyingAny || viewModel.isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 26, height: 26)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.isVerifyingAny)
+            .help("Refresh accounts, identity & usage")
+
+            Button {
+                viewModel.openSettings()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Preferences… (⌘,)")
         }
     }
 
-    private var healthDetailsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(viewModel.snapshot.health.issues) { issue in
+    private var healthAlertBanner: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                    .padding(.top, 1)
+
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(issue.title)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Text(issue.remediation)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let firstIssue = viewModel.snapshot.health.issues.first {
+                        Text(firstIssue.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text(firstIssue.remediation)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if viewModel.snapshot.health.issues.count > 1 {
+                        Text("+ \(viewModel.snapshot.health.issues.count - 1) additional health notice(s) in Preferences")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                if viewModel.hasShimPathIssue {
+                    Button {
+                        viewModel.configureShellPathAutomatically()
+                    } label: {
+                        Label("Fix PATH", systemImage: "wand.and.stars")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
                 Button {
                     viewModel.copyPathExportSnippet()
                 } label: {
-                    Label("Copy PATH export", systemImage: "doc.on.doc")
+                    Text("Copy PATH")
                         .font(.system(size: 11, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Spacer()
+                Spacer(minLength: 0)
             }
         }
-        .padding(10)
-        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(9)
+        .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(.orange.opacity(0.25), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(.orange.opacity(0.28), lineWidth: 0.75)
         )
     }
 
+    // MARK: - Zone 2: Airy Account Cards
+
     @ViewBuilder
-    private var profilesSection: some View {
+    private var zone2AccountCards: some View {
         if viewModel.isLoading && viewModel.snapshot.profiles.isEmpty {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("Loading profiles…")
+                Text("Loading accounts…")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
@@ -216,153 +267,298 @@ public struct MenuPopoverView: View {
                 Image(systemName: "person.crop.circle.badge.plus")
                     .font(.system(size: 26))
                     .foregroundStyle(.secondary)
-                Text("No Claude Code profiles yet")
+                Text("No Claude Code accounts yet")
                     .font(.system(size: 13, weight: .semibold))
-                Text("Add a profile to isolate Claude logins and switch cleanly.")
+                Text("Add a profile to switch between isolated Claude logins cleanly.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 12)
 
                 Button {
-                    isShowingAddAccount = true
+                    currentPage = .addAccount
                 } label: {
                     Label("Add Account…", systemImage: "plus")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .padding(.top, 4)
+                .padding(.top, 2)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 20)
+            .padding(.vertical, 18)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(0.035))
+            )
+        } else if viewModel.snapshot.profiles.count <= 5 {
+            profileCardsStack
+                .focusable()
+                .focused($isListFocused)
+                .focusEffectDisabled()
+                .onKeyPress(.upArrow) {
+                    moveSelection(delta: -1)
+                    return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    moveSelection(delta: 1)
+                    return .handled
+                }
+                .onKeyPress(.return) {
+                    activateSelectedProfile()
+                    return .handled
+                }
         } else {
             ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(Array(viewModel.snapshot.profiles.enumerated()), id: \.element.id) { idx, profile in
-                        AccountRowView(
-                            profile: profile,
-                            verification: viewModel.verifications[profile.name] ?? .unverified,
-                            isSwitching: viewModel.isSwitchingProfile == profile.name,
-                            isKeyboardSelected: selectedProfileIndex == idx,
-                            onSwitch: {
-                                selectedProfileIndex = idx
-                                Task { await viewModel.switchToProfile(profile.name) }
-                            },
-                            onSwitchAndOpenTerminal: {
-                                selectedProfileIndex = idx
-                                Task { await viewModel.switchAndOpenTerminal(profile.name) }
-                            },
-                            onVerify: {
-                                Task { await viewModel.verifyProfile(profile.name) }
-                            },
-                            onRequestRemove: {
-                                profilePendingRemoval = profile
-                            }
-                        )
-                    }
-                }
+                profileCardsStack
             }
-            .frame(maxHeight: 280)
+            .frame(height: 340)
             .focusable()
             .focused($isListFocused)
             .focusEffectDisabled()
             .onKeyPress(.upArrow) {
-                guard !isOverlayPresented else { return .ignored }
                 moveSelection(delta: -1)
                 return .handled
             }
             .onKeyPress(.downArrow) {
-                guard !isOverlayPresented else { return .ignored }
                 moveSelection(delta: 1)
                 return .handled
             }
             .onKeyPress(.return) {
-                guard !isOverlayPresented else { return .ignored }
                 activateSelectedProfile()
                 return .handled
             }
         }
     }
 
-    private var footerSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    isShowingAddAccount = true
-                } label: {
-                    Label("Add Account…", systemImage: "plus")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Spacer()
-
-                Button {
-                    Task { await viewModel.verifyAllProfiles() }
-                } label: {
-                    if viewModel.isVerifyingAny {
-                        HStack(spacing: 4) {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text("Verifying…")
-                                .font(.system(size: 12))
-                        }
-                    } else {
-                        Label("Verify Auth Status", systemImage: "checkmark.shield")
-                            .font(.system(size: 12, weight: .medium))
+    private var profileCardsStack: some View {
+        VStack(spacing: 8) {
+            ForEach(Array(viewModel.snapshot.profiles.enumerated()), id: \.element.id) { idx, profile in
+                AccountRowView(
+                    profile: profile,
+                    verification: viewModel.verifications[profile.name] ?? .unverified,
+                    usage: viewModel.usageByProfile[profile.name],
+                    isSwitching: viewModel.isSwitchingProfile == profile.name,
+                    isKeyboardSelected: selectedProfileIndex == idx,
+                    onSwitch: {
+                        selectedProfileIndex = idx
+                        Task { await viewModel.switchToProfile(profile.name) }
+                    },
+                    onSwitchAndOpenTerminal: {
+                        selectedProfileIndex = idx
+                        Task { await viewModel.switchAndOpenTerminal(profile) }
+                    },
+                    onChooseFolderAndLaunch: {
+                        selectedProfileIndex = idx
+                        Task { await viewModel.switchAndChooseFolder(profile) }
+                    },
+                    onVerify: {
+                        Task { await viewModel.verifyProfile(profile.name) }
+                    },
+                    onRevealInFinder: {
+                        viewModel.revealProfileInFinder(profile)
+                    },
+                    onRequestRemove: {
+                        guard !profile.isSystemDefault else { return }
+                        viewModel.clearBanners()
+                        currentPage = .removeProfile(profile)
                     }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(viewModel.isVerifyingAny || viewModel.snapshot.profiles.isEmpty)
-            }
-
-            Divider()
-
-            HStack {
-                Toggle(
-                    "Launch at Login",
-                    isOn: Binding(
-                        get: { settings.launchAtLogin },
-                        set: { viewModel.setLaunchAtLogin($0) }
-                    )
                 )
-                .toggleStyle(.checkbox)
-                .font(.system(size: 12))
+            }
+        }
+    }
 
-                Spacer()
+    // MARK: - Zone 3: Sleek Workspace & Launch Dock
 
-                Button("Preferences…") {
-                    NSApp.activate(ignoringOtherApps: true)
-                    openSettings()
+    private var zone3WorkspaceDock: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            folderContextRow
+            quickOptionsRow
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        )
+    }
+
+    private var folderContextRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: viewModel.isWorkingDirectoryValid ? "folder.fill" : "exclamationmark.triangle.fill")
+                .font(.system(size: 13.5))
+                .foregroundStyle(viewModel.isWorkingDirectoryValid ? Color.accentColor : Color.orange)
+                .frame(width: 20, height: 20)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(viewModel.workingDirectoryBasename)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(viewModel.isWorkingDirectoryValid ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.orange))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if !viewModel.workingDirectoryParentDisplay.isEmpty {
+                    Text(viewModel.workingDirectoryParentDisplay)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .help(settings.defaultWorkingDirectoryPath.isEmpty ? "Home Directory (~)" : settings.defaultWorkingDirectoryPath)
+
+            Spacer(minLength: 4)
+
+            Menu {
+                if settings.recentWorkingDirectoryPaths.isEmpty {
+                    Text("No recent folders")
+                } else {
+                    ForEach(settings.recentWorkingDirectoryPaths.prefix(8), id: \.self) { recentPath in
+                        Button {
+                            viewModel.selectRecentWorkingDirectory(recentPath)
+                        } label: {
+                            if recentPath == settings.defaultWorkingDirectoryPath {
+                                Label(viewModel.shortenedPath(recentPath), systemImage: "checkmark")
+                            } else {
+                                Text(viewModel.shortenedPath(recentPath))
+                            }
+                        }
+                    }
+                    Divider()
+                }
+
+                Button("Use Home (~)") {
+                    viewModel.clearWorkingDirectory()
+                }
+                .disabled(settings.defaultWorkingDirectoryPath.isEmpty)
+
+                Button("Clear Recent Folders") {
+                    for path in settings.recentWorkingDirectoryPaths {
+                        viewModel.removeRecentWorkingDirectory(path)
+                    }
+                    viewModel.clearWorkingDirectory()
+                }
+                .disabled(settings.recentWorkingDirectoryPaths.isEmpty && settings.defaultWorkingDirectoryPath.isEmpty)
+            } label: {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Recent Folders")
+
+            Button("Choose…") {
+                _ = viewModel.chooseWorkingDirectory(reopenPopoverAfter: true)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+    }
+
+    private var quickOptionsRow: some View {
+        HStack(spacing: 6) {
+            Button {
+                settings.dangerouslySkipPermissions.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("Skip Permissions")
+                        .font(.system(size: 10.5, weight: settings.dangerouslySkipPermissions ? .semibold : .medium))
+                }
+                .foregroundStyle(settings.dangerouslySkipPermissions ? Color.orange : Color.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(
+                    Capsule()
+                        .fill(
+                            settings.dangerouslySkipPermissions
+                                ? Color.orange.opacity(0.15)
+                                : Color.primary.opacity(0.06)
+                        )
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            settings.dangerouslySkipPermissions
+                                ? Color.orange.opacity(0.35)
+                                : Color.primary.opacity(0.08),
+                            lineWidth: 0.75
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Passes --dangerously-skip-permissions • Preview: \(viewModel.launchCommandPreview)")
+
+            Button {
+                settings.continueSessionOnLaunch.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("Continue")
+                        .font(.system(size: 10.5, weight: settings.continueSessionOnLaunch ? .semibold : .medium))
+                }
+                .foregroundStyle(settings.continueSessionOnLaunch ? Color.accentColor : Color.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(
+                    Capsule()
+                        .fill(
+                            settings.continueSessionOnLaunch
+                                ? Color.accentColor.opacity(0.16)
+                                : Color.primary.opacity(0.06)
+                        )
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            settings.continueSessionOnLaunch
+                                ? Color.accentColor.opacity(0.38)
+                                : Color.primary.opacity(0.08),
+                            lineWidth: 0.75
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Resumes last conversation in folder (--continue)")
+
+            if !settings.additionalClaudeFlags.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    viewModel.openSettings()
+                } label: {
+                    Text("+flags")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 4.5)
+                        .background(Color.accentColor.opacity(0.13), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-
-                Text("·")
-                    .foregroundStyle(.quaternary)
-
-                Button("Quit") {
-                    NSApplication.shared.terminate(nil)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .help("Edit Additional CLI Flags in Preferences")
             }
 
-            if let launchError = settings.launchAtLoginError {
-                Text(launchError)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.orange)
+            Spacer(minLength: 4)
+
+            Button("Quit") {
+                NSApplication.shared.terminate(nil)
             }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 4)
+            .help("Quit ClaudeAccountBar (⌘Q)")
         }
     }
 
     private var keyboardShortcutBridges: some View {
         Group {
-            if !isOverlayPresented {
+            if currentPage == .roster {
                 ForEach(Array(viewModel.snapshot.profiles.prefix(9)), id: \.id) { profile in
                     if let digit = "\(profile.index)".first {
                         Button("") {
@@ -371,6 +567,10 @@ public struct MenuPopoverView: View {
                         .keyboardShortcut(KeyEquivalent(digit), modifiers: .command)
                     }
                 }
+                Button("") {
+                    viewModel.openSettings()
+                }
+                .keyboardShortcut(",", modifiers: .command)
             }
         }
         .frame(width: 0, height: 0)
@@ -379,11 +579,21 @@ public struct MenuPopoverView: View {
         .accessibilityHidden(true)
     }
 
-    private func inlineBanner(text: String, isError: Bool, dismissible: Bool) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: isError ? "exclamationmark.circle.fill" : "info.circle.fill")
+    private func inlineToastBanner(
+        text: String,
+        isError: Bool,
+        isSuccess: Bool,
+        dismissible: Bool
+    ) -> some View {
+        let tint: Color = isError ? .red : (isSuccess ? .green : .accentColor)
+        let iconName = isError
+            ? "exclamationmark.circle.fill"
+            : (isSuccess ? "checkmark.circle.fill" : "info.circle.fill")
+
+        return HStack(alignment: .top, spacing: 6) {
+            Image(systemName: iconName)
                 .font(.system(size: 11.5))
-                .foregroundStyle(isError ? .red : .accentColor)
+                .foregroundStyle(tint)
                 .padding(.top, 1)
 
             Text(text)
@@ -406,23 +616,9 @@ public struct MenuPopoverView: View {
         }
         .padding(8)
         .background(
-            (isError ? Color.red : Color.accentColor).opacity(0.10),
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            tint.opacity(0.11),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
-    }
-
-    private var activeHeaderTitle: String {
-        if let active = viewModel.snapshot.activeProfileName {
-            return active
-        }
-        return viewModel.snapshot.profiles.isEmpty ? "No Profiles" : "No Active Profile"
-    }
-
-    private var statusDotColor: Color {
-        if viewModel.snapshot.activeProfileName != nil {
-            return .green
-        }
-        return viewModel.snapshot.profiles.isEmpty ? .gray : .orange
     }
 
     private func syncInitialSelection() {
@@ -456,11 +652,13 @@ public struct MenuPopoverView: View {
     }
 }
 
-/// Reusable Add Account form presented inline in the popover (or in a window from classic menu mode).
+/// Add Account form presented cleanly as its own popover page or standalone window.
 public struct AddAccountInlineView: View {
     public let viewModel: AppViewModel
     public let settings: AppSettings
     public let onClose: () -> Void
+
+    @FocusState private var isProfileNameFocused: Bool
 
     @State private var profileName = ""
     @State private var email = ""
@@ -475,12 +673,7 @@ public struct AddAccountInlineView: View {
     }
 
     private var validationResult: Result<String, Error> {
-        Result {
-            try ProfileNameValidator.validate(
-                profileName,
-                existingNames: viewModel.snapshot.profiles.map(\.name)
-            )
-        }
+        viewModel.validateNewProfileName(profileName)
     }
 
     private var isValidName: Bool {
@@ -491,10 +684,29 @@ public struct AddAccountInlineView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
+                Button {
+                    viewModel.clearBanners()
+                    onClose()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Back")
+                            .font(.system(size: 12))
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
                 Text("Add Claude Account")
                     .font(.system(size: 14, weight: .semibold))
+
                 Spacer()
+
                 Button {
+                    viewModel.clearBanners()
                     onClose()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -510,6 +722,12 @@ public struct AddAccountInlineView: View {
 
                 TextField("e.g. work, personal-2", text: $profileName)
                     .textFieldStyle(.roundedBorder)
+                    .focused($isProfileNameFocused)
+                    .onSubmit {
+                        if isValidName && !isSubmitting {
+                            submit()
+                        }
+                    }
 
                 validationFeedback
             }
@@ -538,8 +756,16 @@ public struct AddAccountInlineView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if let bannerError = viewModel.bannerError {
+                Text(bannerError)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack {
                 Button("Cancel") {
+                    viewModel.clearBanners()
                     onClose()
                 }
                 .keyboardShortcut(.cancelAction)
@@ -562,12 +788,11 @@ public struct AddAccountInlineView: View {
             }
         }
         .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.separator, lineWidth: 0.75)
-        )
-        .padding(12)
+        .onAppear {
+            DispatchQueue.main.async {
+                isProfileNameFocused = true
+            }
+        }
     }
 
     @ViewBuilder
@@ -617,8 +842,7 @@ public struct AddAccountInlineView: View {
     }
 }
 
-/// Inline confirmation card for removing a profile with explicit active-profile warning
-/// and an OFF-by-default destructive `--purge` option.
+/// Remove profile confirmation page presented cleanly in the popover or a standalone window.
 public struct RemoveProfileInlineView: View {
     public let profile: AccountProfile
     public let viewModel: AppViewModel
@@ -635,7 +859,7 @@ public struct RemoveProfileInlineView: View {
     }
 
     private var canSubmit: Bool {
-        (!profile.isActive || confirmForceActive) && !isRemoving
+        !profile.isSystemDefault && (!profile.isActive || confirmForceActive) && !isRemoving
     }
 
     public var body: some View {
@@ -644,303 +868,105 @@ public struct RemoveProfileInlineView: View {
                 Image(systemName: "trash.circle.fill")
                     .font(.system(size: 18))
                     .foregroundStyle(.red)
-                Text("Remove '\(profile.name)'?")
+                Text("Remove '\(profile.displayTitle)'?")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
-            }
-
-            Text("Logs out via official Claude Code and unregisters this profile. Local settings and session history stay intact unless purge is selected.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if profile.isActive {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("This is currently your active profile.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.orange)
-
-                    Toggle("Confirm removing active profile (--force)", isOn: $confirmForceActive)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 12))
-                }
-                .padding(8)
-                .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            }
-
-            Toggle("Also permanently delete profile data (--purge)", isOn: $purgeData)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 12, weight: purgeData ? .semibold : .regular))
-                .foregroundStyle(purgeData ? .red : .primary)
-
-            if purgeData {
-                Text("Warning: --purge permanently deletes this profile's settings, sessions, plugins, and history.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack {
-                Button("Cancel") {
+                Button {
                     onClose()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
                 }
-                .keyboardShortcut(.cancelAction)
+                .buttonStyle(.plain)
+            }
 
-                Spacer()
+            if profile.isSystemDefault {
+                Text("The Default (~/.claude) profile represents your system Claude Code folder and cannot be removed. You can hide it in Preferences → General.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                Button(role: .destructive) {
-                    isRemoving = true
-                    Task {
-                        let ok = await viewModel.removeProfile(
-                            name: profile.name,
-                            purge: purgeData,
-                            force: profile.isActive && confirmForceActive
-                        )
-                        isRemoving = false
-                        if ok {
-                            onClose()
+                HStack {
+                    Spacer()
+                    Button("Close") {
+                        onClose()
+                    }
+                    .keyboardShortcut(.cancelAction)
+                }
+            } else {
+                Text("Logs out via official Claude Code and unregisters this profile. Local settings and session history stay intact unless purge is selected.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if profile.isActive {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("This is currently your active profile.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.orange)
+
+                        Toggle("Confirm removing active profile (--force)", isOn: $confirmForceActive)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 12))
+                    }
+                    .padding(8)
+                    .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+
+                Toggle("Also permanently delete profile data (--purge)", isOn: $purgeData)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12, weight: purgeData ? .semibold : .regular))
+                    .foregroundStyle(purgeData ? .red : .primary)
+
+                if purgeData {
+                    Text("Warning: --purge permanently deletes this profile's settings, sessions, plugins, and history.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let bannerError = viewModel.bannerError {
+                    Text(bannerError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Button("Cancel") {
+                        onClose()
+                    }
+                    .keyboardShortcut(.cancelAction)
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        isRemoving = true
+                        Task {
+                            let ok = await viewModel.removeProfile(
+                                name: profile.name,
+                                purge: purgeData,
+                                force: profile.isActive && confirmForceActive
+                            )
+                            isRemoving = false
+                            if ok {
+                                onClose()
+                            }
+                        }
+                    } label: {
+                        if isRemoving {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(purgeData ? "Remove & Purge" : "Remove Profile")
                         }
                     }
-                } label: {
-                    if isRemoving {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text(purgeData ? "Remove & Purge" : "Remove Profile")
-                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(!canSubmit)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(!canSubmit)
             }
         }
         .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.separator, lineWidth: 0.75)
-        )
-        .padding(12)
-    }
-}
-
-/// Classic macOS `.menu` mode content with full feature parity.
-public struct MenuBarClassicMenuContent: View {
-    @Bindable public var viewModel: AppViewModel
-    @Bindable public var settings: AppSettings
-
-    @Environment(\.openSettings) private var openSettings
-
-    public init(viewModel: AppViewModel, settings: AppSettings) {
-        self.viewModel = viewModel
-        self.settings = settings
-    }
-
-    public var body: some View {
-        Group {
-            Text(activeSummaryLine)
-            Text("Applies to newly opened Claude sessions")
-
-            if !viewModel.snapshot.health.isHealthy {
-                Divider()
-                Menu("Health Check (\(viewModel.snapshot.health.issues.count) issue(s))") {
-                    ForEach(viewModel.snapshot.health.issues) { issue in
-                        Text(issue.title)
-                    }
-                    Divider()
-                    Button("Copy PATH export") {
-                        viewModel.copyPathExportSnippet()
-                    }
-                    Button("Refresh") {
-                        Task { await viewModel.refresh() }
-                    }
-                }
-            }
-
-            if let errorMessage = viewModel.snapshot.errorMessage {
-                Divider()
-                Text("Error: \(errorMessage)")
-            }
-
-            Divider()
-
-            if viewModel.snapshot.profiles.isEmpty {
-                Text("No Claude Code profiles yet")
-            } else {
-                ForEach(viewModel.snapshot.profiles) { profile in
-                    let title = profileMenuTitle(for: profile)
-                    if profile.index >= 1 && profile.index <= 9,
-                       let digit = "\(profile.index)".first {
-                        Button(title) {
-                            Task { await viewModel.switchToProfile(profile.name) }
-                        }
-                        .keyboardShortcut(KeyEquivalent(digit), modifiers: .command)
-                    } else {
-                        Button(title) {
-                            Task { await viewModel.switchToProfile(profile.name) }
-                        }
-                    }
-                }
-
-                Menu("Switch & Open Terminal") {
-                    ForEach(viewModel.snapshot.profiles) { profile in
-                        Button("\(profile.index). \(profile.name)") {
-                            Task { await viewModel.switchAndOpenTerminal(profile.name) }
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            Button("Add Account…") {
-                AddAccountWindowController.shared.show(viewModel: viewModel, settings: settings)
-            }
-
-            if !viewModel.snapshot.profiles.isEmpty {
-                Menu("Remove Profile") {
-                    ForEach(viewModel.snapshot.profiles) { profile in
-                        Button("\(profile.name)\(profile.isActive ? " (active)" : "")…") {
-                            presentClassicRemoveConfirmation(for: profile)
-                        }
-                    }
-                }
-            }
-
-            Button("Verify Auth Status") {
-                Task { await viewModel.verifyAllProfiles() }
-            }
-            .disabled(viewModel.snapshot.profiles.isEmpty || viewModel.isVerifyingAny)
-
-            Button("Refresh") {
-                Task { await viewModel.refresh() }
-            }
-
-            Divider()
-
-            Toggle(
-                "Launch at Login",
-                isOn: Binding(
-                    get: { settings.launchAtLogin },
-                    set: { viewModel.setLaunchAtLogin($0) }
-                )
-            )
-
-            Button("Preferences…") {
-                NSApp.activate(ignoringOtherApps: true)
-                openSettings()
-            }
-
-            Divider()
-
-            Button("Quit ClaudeAccountBar") {
-                NSApplication.shared.terminate(nil)
-            }
-            .keyboardShortcut("q", modifiers: .command)
-        }
-    }
-
-    private var activeSummaryLine: String {
-        if let active = viewModel.snapshot.activeProfileName {
-            return "Active: \(active)"
-        }
-        return "Active: None"
-    }
-
-    private func profileMenuTitle(for profile: AccountProfile) -> String {
-        let prefix = profile.isActive ? "✓ " : "    "
-        var suffix = ""
-        if let state = viewModel.verifications[profile.name] {
-            switch state {
-            case .verified(let loggedIn, let email, _, _, _, _):
-                suffix = loggedIn ? " (\(email ?? "logged in"))" : " (logged out)"
-            case .failed:
-                suffix = " (verify failed)"
-            case .checking:
-                suffix = " (checking…)"
-            case .unverified:
-                break
-            }
-        }
-        return "\(prefix)\(profile.index). \(profile.name)\(suffix)"
-    }
-
-    private func presentClassicRemoveConfirmation(for profile: AccountProfile) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Remove '\(profile.name)'?"
-        alert.informativeText = profile.isActive
-            ? "This is currently the active profile and will be removed with --force. Local files are kept unless you check --purge below."
-            : "Logs out via Claude Code and unregisters this profile. Local files are kept unless you check --purge below."
-
-        let purgeCheckbox = NSButton(
-            checkboxWithTitle: "Also permanently delete profile data (--purge)",
-            target: nil,
-            action: nil
-        )
-        purgeCheckbox.state = .off
-        alert.accessoryView = purgeCheckbox
-
-        alert.addButton(withTitle: "Remove")
-        alert.addButton(withTitle: "Cancel")
-
-        let response = alert.runModal()
-        guard response == .alertFirstButtonReturn else { return }
-
-        let shouldPurge = purgeCheckbox.state == .on
-        Task {
-            await viewModel.removeProfile(
-                name: profile.name,
-                purge: shouldPurge,
-                force: profile.isActive
-            )
-        }
-    }
-}
-
-/// Hosts `AddAccountInlineView` in a lightweight window when triggered from classic `.menu` mode.
-@MainActor
-private final class AddAccountWindowController {
-    static let shared = AddAccountWindowController()
-
-    private var window: NSWindow?
-
-    private init() {}
-
-    func show(viewModel: AppViewModel, settings: AppSettings) {
-        let contentView = AddAccountInlineView(
-            viewModel: viewModel,
-            settings: settings,
-            onClose: { [weak self] in
-                self?.window?.close()
-            }
-        )
-        .frame(width: 340)
-
-        let hostingController = NSHostingController(rootView: contentView)
-
-        if let existing = window {
-            existing.contentViewController = hostingController
-            existing.center()
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
-            return
-        }
-
-        let created = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 320),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        created.title = "Add Claude Account"
-        created.isReleasedWhenClosed = false
-        created.contentViewController = hostingController
-        created.center()
-        self.window = created
-
-        NSApp.activate(ignoringOtherApps: true)
-        created.makeKeyAndOrderFront(nil)
     }
 }
