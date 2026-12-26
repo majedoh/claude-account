@@ -50,6 +50,20 @@ public struct ConfigSyncReport: Sendable, Equatable {
     }
 }
 
+public enum ConfigSyncError: Error, LocalizedError, Sendable, Equatable {
+    case disallowedItem(String)
+    case missingSymlinkTarget(item: String, targetPath: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .disallowedItem(let name):
+            return "Refused to sync disallowed config item '\(name)'."
+        case .missingSymlinkTarget(let item, let targetPath):
+            return "Cannot convert '\(item)' to an independent copy because source target is missing: \(targetPath)"
+        }
+    }
+}
+
 public struct ConfigSyncService: Sendable {
     private static let allowedItemNames: Set<String> = Set(ConfigSyncItem.allCases.map(\.rawValue))
     private static let forbiddenSubstrings: [String] = [
@@ -171,6 +185,67 @@ public struct ConfigSyncService: Sendable {
             removedItems.append(item.rawValue)
         }
         return removedItems
+    }
+
+    public func itemLinkState(item: ConfigSyncItem, inProfileDir profileDir: URL) -> ConfigItemLinkState {
+        guard Self.isAllowedItemName(item.rawValue) else {
+            return .notPresent
+        }
+
+        let destinationURL = profileDir.appendingPathComponent(item.rawValue)
+        switch inspectEntry(at: destinationURL, fileManager: FileManager.default) {
+        case .missing:
+            return .notPresent
+        case .nonSymlink:
+            return .independentCopy
+        case .symlink(let currentDestination):
+            if isTargetInsideGlobalClaudeDir(currentDestination, relativeTo: destinationURL) {
+                return .managedSymlink
+            }
+            return .otherSymlink
+        }
+    }
+
+    @discardableResult
+    public func materializeIndependentCopy(item: ConfigSyncItem, inProfileDir profileDir: URL) throws -> Bool {
+        guard Self.isAllowedItemName(item.rawValue) else {
+            throw ConfigSyncError.disallowedItem(item.rawValue)
+        }
+
+        let fm = FileManager.default
+        let destinationURL = profileDir.appendingPathComponent(item.rawValue)
+        guard case let .symlink(currentDestination) = inspectEntry(at: destinationURL, fileManager: fm),
+              isTargetInsideGlobalClaudeDir(currentDestination, relativeTo: destinationURL) else {
+            return false
+        }
+
+        let targetURL: URL
+        if currentDestination.hasPrefix("/") {
+            targetURL = URL(fileURLWithPath: currentDestination)
+        } else {
+            targetURL = destinationURL.deletingLastPathComponent().appendingPathComponent(currentDestination)
+        }
+
+        let resolvedSourceURL = targetURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard fm.fileExists(atPath: resolvedSourceURL.path) else {
+            throw ConfigSyncError.missingSymlinkTarget(item: item.rawValue, targetPath: targetURL.path)
+        }
+
+        let stagingURL = profileDir.appendingPathComponent(".\(item.rawValue).copy-\(UUID().uuidString)")
+        defer {
+            try? fm.removeItem(at: stagingURL)
+        }
+
+        try fm.copyItem(at: resolvedSourceURL, to: stagingURL)
+        try fm.removeItem(at: destinationURL)
+        do {
+            try fm.moveItem(at: stagingURL, to: destinationURL)
+        } catch {
+            try? fm.createSymbolicLink(at: destinationURL, withDestinationURL: targetURL)
+            throw error
+        }
+
+        return true
     }
 
     private enum DestinationEntry {

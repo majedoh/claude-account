@@ -63,6 +63,14 @@ final class SecurityGuardrailTests: XCTestCase {
             scannedRelativePaths.contains("Sources/ClaudeAccountBar/Services/LocalUsageService.swift"),
             "Expected LocalUsageService.swift to be scanned by security guardrails"
         )
+        XCTAssertTrue(
+            scannedRelativePaths.contains("Sources/ClaudeAccountBar/Views/SettingsView.swift"),
+            "Expected SettingsView.swift to be scanned by security guardrails"
+        )
+        XCTAssertTrue(
+            scannedRelativePaths.contains("Sources/ClaudeAccountBar/Services/TerminalLauncher.swift"),
+            "Expected TerminalLauncher.swift to be scanned by security guardrails"
+        )
 
         for fileURL in swiftFiles.sorted(by: { $0.path < $1.path }) {
             let sourceText = try String(contentsOf: fileURL, encoding: .utf8)
@@ -117,8 +125,8 @@ final class SecurityGuardrailTests: XCTestCase {
         XCTAssertEqual(infoPlist["LSUIElement"] as? Bool, true)
         XCTAssertEqual(infoPlist["LSMultipleInstancesProhibited"] as? Bool, true)
         XCTAssertEqual(infoPlist["CFBundleIconFile"] as? String, "AppIcon")
-        XCTAssertEqual(infoPlist["CFBundleShortVersionString"] as? String, "1.2.0")
-        XCTAssertEqual(infoPlist["CFBundleVersion"] as? String, "3")
+        XCTAssertEqual(infoPlist["CFBundleShortVersionString"] as? String, "1.5.0")
+        XCTAssertEqual(infoPlist["CFBundleVersion"] as? String, "7")
         XCTAssertEqual(infoPlist["CFBundleIdentifier"] as? String, "com.claudeaccountbar.app")
         XCTAssertEqual(infoPlist["CFBundleExecutable"] as? String, "ClaudeAccountBar")
         XCTAssertEqual(infoPlist["NSPrincipalClass"] as? String, "NSApplication")

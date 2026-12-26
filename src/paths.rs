@@ -15,6 +15,7 @@ pub struct AppPaths {
     pub profiles_dir: PathBuf,
     pub shim_dir: PathBuf,
     pub shim: PathBuf,
+    pub cli_shim: PathBuf,
     pub installed_executable: PathBuf,
 }
 
@@ -61,6 +62,7 @@ impl AppPaths {
             profile_reservations_dir: config_dir.join("profile-reservations"),
             profiles_dir: data_dir.join("profiles"),
             shim: shim_dir.join("claude"),
+            cli_shim: shim_dir.join("claude-account"),
             installed_executable: data_dir.join("libexec/claude-account"),
             config_dir,
             data_dir,

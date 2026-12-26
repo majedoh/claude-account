@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 #[cfg(any(target_os = "macos", test))]
@@ -10,13 +11,16 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(target_os = "macos")]
-use std::process::{Child, ExitStatus, Output, Stdio};
+use std::process::{Child, ExitStatus, Output};
+use std::process::Stdio;
 #[cfg(target_os = "macos")]
 use std::thread::{self, JoinHandle};
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::paths::AppPaths;
 use crate::state;
@@ -63,6 +67,144 @@ pub fn exec_active_profile(paths: &AppPaths, arguments: &[OsString]) -> Result<(
     command.args(arguments);
     let error = command.exec();
     Err(error).with_context(|| format!("failed to execute {}", real_claude.display()))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecPlan {
+    pub profile: String,
+    pub executable: PathBuf,
+    pub argv: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    pub env_set: BTreeMap<String, String>,
+    pub env_unset: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedAuthStatus {
+    pub logged_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_expires_at: Option<String>,
+}
+
+pub fn profile_env_vars(config_dir: &Path) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut env_set = BTreeMap::new();
+    let dir_str = config_dir.to_string_lossy().into_owned();
+    env_set.insert("CLAUDE_CONFIG_DIR".to_owned(), dir_str.clone());
+    #[cfg(target_os = "macos")]
+    env_set.insert("CLAUDE_SECURESTORAGE_CONFIG_DIR".to_owned(), dir_str);
+
+    let env_unset = if env::var_os("CLAUDE_ACCOUNT_PRESERVE_AUTH_ENV").as_deref()
+        == Some("1".as_ref())
+    {
+        Vec::new()
+    } else {
+        AUTH_ENVIRONMENT.iter().map(|s| (*s).to_owned()).collect()
+    };
+
+    (env_set, env_unset)
+}
+
+pub fn build_exec_plan(
+    profile_name: &str,
+    config_dir: &Path,
+    real_claude: &Path,
+    cwd: Option<&Path>,
+    resume: Option<&str>,
+    continue_session: bool,
+    extra_args: &[String],
+) -> Result<ExecPlan> {
+    validate_executable(real_claude)?;
+    validate_platform_support(real_claude)?;
+
+    let resolved_cwd = match cwd {
+        Some(dir) => {
+            let meta = fs::metadata(dir)
+                .with_context(|| format!("working directory does not exist: {}", dir.display()))?;
+            if !meta.is_dir() {
+                bail!("--cwd path is not a directory: {}", dir.display());
+            }
+            Some(dir.to_path_buf())
+        }
+        None => None,
+    };
+
+    let mut argv = Vec::new();
+    if let Some(session_id) = resume {
+        argv.push("--resume".to_owned());
+        argv.push(session_id.to_owned());
+    } else if continue_session {
+        argv.push("--continue".to_owned());
+    }
+    argv.extend(extra_args.iter().cloned());
+
+    let (env_set, env_unset) = profile_env_vars(config_dir);
+
+    Ok(ExecPlan {
+        profile: profile_name.to_owned(),
+        executable: real_claude.to_path_buf(),
+        argv,
+        cwd: resolved_cwd,
+        env_set,
+        env_unset,
+    })
+}
+
+pub fn exec_profile(plan: &ExecPlan, config_dir: &Path) -> Result<()> {
+    let mut command = managed_command(&plan.executable, config_dir);
+    if let Some(cwd) = &plan.cwd {
+        command.current_dir(cwd);
+    }
+    command.args(&plan.argv);
+    let error = command.exec();
+    Err(error).with_context(|| format!("failed to execute {}", plan.executable.display()))
+}
+
+pub fn query_auth_status_allowlisted(
+    real_claude: &Path,
+    config_dir: &Path,
+) -> Result<VerifiedAuthStatus> {
+    let output = managed_command(real_claude, config_dir)
+        .args(["auth", "status", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .context("failed to run `claude auth status --json`")?;
+    if !output.status.success() {
+        bail!("`claude auth status --json` exited with non-zero status");
+    }
+    let raw: Value = serde_json::from_slice(&output.stdout)
+        .context("invalid JSON returned by `claude auth status --json`")?;
+
+    // Allowlist strictly non-secret fields only.
+    let logged_in = raw
+        .get("loggedIn")
+        .and_then(Value::as_bool)
+        .context("`auth status --json` missing boolean `loggedIn` field")?;
+    let auth_method = raw
+        .get("authMethod")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let plan_tier = raw
+        .get("planTier")
+        .or_else(|| raw.get("subscriptionType"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let login_expires_at = raw
+        .get("loginExpiresAt")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    Ok(VerifiedAuthStatus {
+        logged_in,
+        auth_method,
+        plan_tier,
+        login_expires_at,
+    })
 }
 
 pub fn managed_command(real_claude: &Path, config_dir: &Path) -> Command {

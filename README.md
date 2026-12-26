@@ -71,10 +71,7 @@ tar -xzf "${ARCHIVE}"
 ./claude-account install
 ```
 
-The installer prints one `export PATH=...` line. Add it to your shell startup
-file (`~/.zshrc` for the default macOS shell or `~/.bashrc` for Bash) and open a
-new terminal. The shim lives in its own directory; it does not replace the
-official Claude executable.
+The installer symlinks both `bin/claude` and `bin/claude-account` and prints one `export PATH=...` line. Add it to your shell startup file (`~/.zshrc` for the default macOS shell, `~/.bashrc` for Bash, or `~/.config/fish/config.fish` for Fish) and open a new terminal. The shims live in their own directory; they do not replace the official Claude executable.
 
 Release archives are checksum-protected but are not currently signed or
 notarized. If macOS Gatekeeper blocks a downloaded binary, build from source
@@ -171,6 +168,47 @@ claude account remove personal --purge --yes
 Removing the active profile is refused unless `--force` is supplied.
 `--purge` permanently deletes that profile's settings, sessions, plugins, and
 history in addition to its stored login.
+
+### Inspect status, cooldowns, schedules & smart rotation (v1.5.0)
+
+All account subcommands accept `--json` for machine-readable output (`{"schema_version":1,"ok":true,...}`) and can be invoked either as `claude account <cmd>` or directly as `claude-account <cmd>`.
+
+```bash
+# Inspect readiness, effective cooldowns (manual + passive local JSONL rate limits), and local usage
+claude-account status --json
+
+# Recommend or atomically switch to the best available account (skipping cooled-down / disabled profiles)
+claude-account recommend --json
+claude-account recommend --switch --json
+
+# Atomic compare-and-swap failover (marks current profile cooled down and switches to next eligible)
+claude-account failover --if-active work --for 5h --kind manual --json
+
+# Manage explicit profile cooldowns
+claude-account cooldown set work --for 2h --kind manual --reason "rate limit" --json
+claude-account cooldown clear work --json
+claude-account cooldown list --json
+
+# Configure optional per-profile reset schedules, priorities, labels, and workspace handoffs
+claude-account schedule set work --weekly "sunday 13:00" --tz UTC --priority 0 --label "Primary" --json
+claude-account handoff set default --cwd /path/to/workspace --json
+
+# Launch Claude Code pinned to a profile without mutating global active state, or print isolation env
+claude-account exec --profile personal -- --model opus
+claude-account env personal --sh
+
+# Audit and repair local shims, permissions (0700/0600), and profile symlinks
+claude-account doctor --json
+claude-account doctor --fix
+```
+
+### macOS Menu Bar App (`ClaudeAccountBar` v1.5.0)
+
+On macOS 14+, [`ClaudeAccountBar`](ClaudeAccountBar/README.md) provides a native SwiftUI/AppKit menu bar companion with zero direct network access and zero credential/Keychain reads:
+
+- Live cooldown countdowns (`COOLDOWN · 1h 12m`), passive local JSONL rate-limit detection, amber menu bar indicator, and 1-click recovery strip to switch to the next available account
+- Order-consistent keyboard shortcuts (`⌘1`–`⌘9`, global `⌃⌥⌘1`–`⌃⌥⌘9`, `⌃⌥⌘N`), 1-click session resume, Launch Studio presets, Smart Workspaces, and automated `zsh`/`bash`/`fish` PATH setup
+- Build and sign locally with `./ClaudeAccountBar/scripts/build-app.sh`
 
 ### Get help
 

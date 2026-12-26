@@ -1,7 +1,19 @@
 import AppKit
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 import UserNotifications
+
+public struct AccountRecentSessionItem: Sendable, Equatable, Identifiable {
+    public var id: String { "\(profile.name)::\(session.sessionId)" }
+    public let profile: AccountProfile
+    public let session: RecentClaudeSession
+
+    public init(profile: AccountProfile, session: RecentClaudeSession) {
+        self.profile = profile
+        self.session = session
+    }
+}
 
 /// Coordinates profile discovery, switching, local usage telemetry, identity caching,
 /// global hotkeys, terminal launching, config sync, PATH repair, and filesystem watching.
@@ -24,6 +36,8 @@ public final class AppViewModel {
     public private(set) var snapshot: AccountSnapshot
     public private(set) var verifications: [String: AccountVerificationState] = [:]
     public private(set) var usageByProfile: [String: AccountUsageSummary] = [:]
+    public private(set) var diagnosticsByProfile: [String: ProfileDiagnostics] = [:]
+    public var selectedSettingsSection: SettingsSidebarSection = .accounts
     public private(set) var isLoading: Bool = false
     public private(set) var isSwitchingProfile: String?
     public private(set) var isVerifyingAny: Bool = false
@@ -32,6 +46,9 @@ public final class AppViewModel {
     public var bannerNoticeIsSuccess: Bool = false
     public private(set) var syncStatusMessage: String?
     public private(set) var lastSwitchedProfile: String?
+    public var isPopoverVisible: Bool = false
+    public private(set) var cachedDirectoryValidityByPath: [String: Bool] = [:]
+    public private(set) var cachedGitBranchByPath: [String: String?] = [:]
 
     @ObservationIgnored
     public var onRequestClosePopover: (() -> Void)?
@@ -39,6 +56,8 @@ public final class AppViewModel {
     public var onRequestShowPopover: (() -> Void)?
     @ObservationIgnored
     public var onRequestOpenSettings: (() -> Void)?
+    @ObservationIgnored
+    public var onRequestOpenSettingsSection: ((SettingsSidebarSection?) -> Void)?
     @ObservationIgnored
     public var onRequestOpenAddAccount: (() -> Void)?
     @ObservationIgnored
@@ -70,6 +89,107 @@ public final class AppViewModel {
         snapshot.profiles.filter { !$0.isSystemDefault }
     }
 
+    public var orderedProfiles: [AccountProfile] {
+        let profiles = snapshot.profiles
+        let order = settings.profileSortOrder
+        let sorted: [AccountProfile]
+        if order.isEmpty {
+            sorted = profiles
+        } else {
+            var rankByName: [String: Int] = [:]
+            for (idx, name) in order.enumerated() where rankByName[name] == nil {
+                rankByName[name] = idx
+            }
+            sorted = profiles.enumerated().sorted { lhs, rhs in
+                switch (rankByName[lhs.element.name], rankByName[rhs.element.name]) {
+                case let (leftRank?, rightRank?):
+                    return leftRank < rightRank
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    return lhs.offset < rhs.offset
+                }
+            }.map(\.element)
+        }
+        return sorted.enumerated().map { offset, profile in
+            let slotIndex = offset + 1
+            return profile.index == slotIndex ? profile : profile.withIndex(slotIndex)
+        }
+    }
+
+    public func availabilityState(
+        for profile: AccountProfile,
+        now: Date = Date()
+    ) -> ProfileAvailabilityState {
+        profile.availabilityState(
+            verification: verifications[profile.name] ?? .unverified,
+            usage: usageByProfile[profile.name],
+            treatExhaustedWindowAsCooldown: settings.usageDisplayMode == .rolling5hWindow,
+            now: now
+        )
+    }
+
+    public func bestAvailableProfile(
+        excluding excludedNames: Set<String> = [],
+        now: Date = Date()
+    ) -> AccountProfile? {
+        let candidates = orderedProfiles.filter { profile in
+            guard !excludedNames.contains(profile.name) else { return false }
+            let state = availabilityState(for: profile, now: now)
+            switch state {
+            case .available, .active:
+                return true
+            case .activeCooldown, .cooldown, .disabled, .loggedOut, .authError:
+                return false
+            }
+        }
+        return candidates.min { lhs, rhs in
+            if lhs.priority != rhs.priority {
+                return lhs.priority < rhs.priority
+            }
+            return lhs.index < rhs.index
+        }
+    }
+
+    public var allRecentSessions: [AccountRecentSessionItem] {
+        var collected: [AccountRecentSessionItem] = []
+        for profile in orderedProfiles {
+            let sessions = usageByProfile[profile.name]?.recentSessions ?? []
+            for session in sessions {
+                collected.append(AccountRecentSessionItem(profile: profile, session: session))
+            }
+        }
+        return collected.sorted { lhs, rhs in
+            if lhs.session.lastActiveAt != rhs.session.lastActiveAt {
+                return lhs.session.lastActiveAt > rhs.session.lastActiveAt
+            }
+            if lhs.profile.index != rhs.profile.index {
+                return lhs.profile.index < rhs.profile.index
+            }
+            return lhs.session.sessionId < rhs.session.sessionId
+        }
+    }
+
+    public func displayTitle(for profile: AccountProfile) -> String {
+        settings.displayName(for: profile)
+    }
+
+    public func activeEmailPrefix(for profile: AccountProfile? = nil) -> String? {
+        guard let target = profile ?? snapshot.activeProfile,
+              case .verified(_, let email, _, _, _, _) = verifications[target.name],
+              let rawEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawEmail.isEmpty else {
+            return nil
+        }
+        if let atIndex = rawEmail.firstIndex(of: "@") {
+            let prefix = String(rawEmail[..<atIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return prefix.isEmpty ? nil : prefix
+        }
+        return rawEmail
+    }
+
     public var configuredWorkingDirectoryURL: URL? {
         let trimmed = settings.defaultWorkingDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -79,9 +199,12 @@ public final class AppViewModel {
 
     public var isWorkingDirectoryValid: Bool {
         guard let url = configuredWorkingDirectoryURL else { return true }
-        var isDirectory: ObjCBool = false
-        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
-            && isDirectory.boolValue
+        let key = url.standardizedFileURL.path
+        if let cached = cachedDirectoryValidityByPath[key] {
+            return cached
+        }
+        scheduleDirectoryMetadataProbeIfNeeded(for: url)
+        return true
     }
 
     public var launchConfigurationError: String? {
@@ -89,7 +212,22 @@ public final class AppViewModel {
             return "Working folder not found: \(displayWorkingDirectory)"
         }
         do {
-            _ = try TerminalLauncher.parseAdditionalFlags(settings.additionalClaudeFlags)
+            let config = try resolvedLaunchConfiguration(
+                for: snapshot.activeProfile,
+                prependRealClaudeDirForDefault: true,
+                allowDiskIO: false
+            )
+            if let dir = config.workingDirectory {
+                let key = dir.standardizedFileURL.path
+                if let valid = cachedDirectoryValidityByPath[key] {
+                    if !valid {
+                        return "Working folder not found: \(shortenedPath(dir.path))"
+                    }
+                } else {
+                    scheduleDirectoryMetadataProbeIfNeeded(for: dir)
+                }
+            }
+            try TerminalLauncher.validateLaunchArguments(config)
             return nil
         } catch {
             return error.localizedDescription
@@ -97,15 +235,37 @@ public final class AppViewModel {
     }
 
     public var currentLaunchConfiguration: ClaudeLaunchConfiguration {
-        let flags = (try? TerminalLauncher.parseAdditionalFlags(settings.additionalClaudeFlags)) ?? []
+        if let resolved = try? resolvedLaunchConfiguration(
+            for: snapshot.activeProfile,
+            prependRealClaudeDirForDefault: true,
+            allowDiskIO: false
+        ) {
+            return resolved
+        }
         let activeProfile = snapshot.activeProfile
         return ClaudeLaunchConfiguration(
             workingDirectory: configuredWorkingDirectoryURL,
-            dangerouslySkipPermissions: settings.dangerouslySkipPermissions,
-            continueLastSession: settings.continueSessionOnLaunch,
-            additionalFlags: flags,
+            dangerouslySkipPermissions: settings.permissionMode == .bypassPermissions,
+            continueLastSession: settings.sessionMode == .continueLast,
+            additionalFlags: [],
             targetKind: activeProfile?.storageKind ?? .managed,
-            realClaudeURL: snapshot.realClaudeURL
+            realClaudeURL: snapshot.realClaudeURL,
+            permissionMode: settings.permissionMode,
+            modelFlag: resolvedModelFlag(),
+            fallbackModelFlag: nil,
+            effortLevel: settings.effortLevel,
+            sessionMode: settings.sessionMode,
+            forkSession: settings.forkSessionOnResume,
+            remoteControlMode: settings.remoteControlMode,
+            chromeMode: settings.chromeMode,
+            connectIDE: settings.connectIDEOnLaunch,
+            safeMode: settings.safeModeOnLaunch,
+            bareMode: settings.bareModeOnLaunch,
+            verbose: settings.verboseOnLaunch,
+            useWorktree: settings.worktreeOnLaunch,
+            prependRealClaudeDirToPathForDefault: true,
+            autoCompactMode: settings.autoCompactMode,
+            openInDesktop: settings.openInClaudeDesktop
         )
     }
 
@@ -143,26 +303,386 @@ public final class AppViewModel {
 
     public var launchCommandPreview: String {
         do {
-            let parsedFlags = try TerminalLauncher.parseAdditionalFlags(settings.additionalClaudeFlags)
-            let activeProfile = snapshot.activeProfile
-            let targetKind = activeProfile?.storageKind ?? .managed
-            let config = ClaudeLaunchConfiguration(
-                workingDirectory: configuredWorkingDirectoryURL,
-                dangerouslySkipPermissions: settings.dangerouslySkipPermissions,
-                continueLastSession: settings.continueSessionOnLaunch,
-                additionalFlags: parsedFlags,
-                targetKind: targetKind,
-                realClaudeURL: snapshot.realClaudeURL
+            let config = try resolvedLaunchConfiguration(
+                for: snapshot.activeProfile,
+                prependRealClaudeDirForDefault: true,
+                allowDiskIO: false
             )
             let commandLine = try TerminalLauncher.buildClaudeCommandLine(
                 paths: currentPaths,
                 isShimInPath: true,
                 configuration: config
             )
-            return formatCommandForPreview(commandLine)
+            return formatCommandForPreview(
+                commandLine,
+                workingDirectory: config.workingDirectory,
+                realClaudeURL: config.realClaudeURL
+            )
         } catch {
             return "Invalid configuration: \(error.localizedDescription)"
         }
+    }
+
+    public var hasAnyFailedUpdateMarker: Bool {
+        diagnosticsByProfile.values.contains(where: \.lastUpdateFailed)
+    }
+
+    public var profilesWithRemoteControlAtStartup: [AccountProfile] {
+        snapshot.profiles.filter { diagnosticsByProfile[$0.name]?.remoteControlAtStartupEnabled == true }
+    }
+
+    public func resolvedModelFlag(for override: ProfileLaunchOverride? = nil) -> String? {
+        resolvedModelFlag(for: override?.modelChoice ?? settings.modelChoice, customName: nil)
+    }
+
+    private func resolvedModelFlag(for choice: ClaudeModelChoice, customName: String?) -> String? {
+        switch choice {
+        case .defaultModel:
+            return nil
+        case .custom:
+            let source = customName ?? settings.customModelName
+            let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .opus, .sonnet, .fable, .haiku:
+            return choice.cliValue
+        }
+    }
+
+    public func resolvedLaunchConfiguration(
+        for profile: AccountProfile?,
+        workingDirectoryOverride: URL? = nil,
+        sessionModeOverride: ClaudeSessionMode? = nil,
+        safeModeOverride: Bool? = nil,
+        prependRealClaudeDirForDefault: Bool = true,
+        resumeSessionIDOverride: String? = nil,
+        presetOverride: LaunchPreset? = nil,
+        openInDesktopOverride: Bool? = nil,
+        allowDiskIO: Bool = true
+    ) throws -> ClaudeLaunchConfiguration {
+        let parsedFlags = try TerminalLauncher.parseAdditionalFlags(settings.additionalClaudeFlags)
+        let profileOverride = profile.flatMap { settings.override(for: $0.name) }
+
+        let resolvedWorkingDirectory: URL?
+        if let workingDirectoryOverride {
+            resolvedWorkingDirectory = workingDirectoryOverride
+        } else if let overridePath = profileOverride?.workingDirectoryPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !overridePath.isEmpty {
+            let expanded = (overridePath as NSString).expandingTildeInPath
+            resolvedWorkingDirectory = URL(fileURLWithPath: expanded, isDirectory: true)
+        } else {
+            resolvedWorkingDirectory = configuredWorkingDirectoryURL
+        }
+
+        let targetKind: ProfileStorageKind = profile?.storageKind ?? .managed
+        let resolvedRealClaudeURL: URL?
+        if targetKind == .systemDefault {
+            if let cachedReal = snapshot.realClaudeURL {
+                resolvedRealClaudeURL = cachedReal
+            } else if allowDiskIO {
+                resolvedRealClaudeURL = service.checkHealth(
+                    paths: currentPaths,
+                    customManagerPath: settings.customManagerPath
+                ).realClaudeURL
+            } else {
+                resolvedRealClaudeURL = nil
+            }
+        } else {
+            resolvedRealClaudeURL = snapshot.realClaudeURL
+        }
+
+        let ruleLookupPath = resolvedWorkingDirectory?.path ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let workspaceRule = settings.workspaceRule(for: ruleLookupPath)
+        let allPresets = settings.allPresets
+        let workspaceRulePreset = workspaceRule?.preferredPresetID.flatMap { id in
+            allPresets.first(where: { $0.id == id })
+        }
+        let profilePreset = profileOverride?.defaultPresetID.flatMap { id in
+            allPresets.first(where: { $0.id == id })
+        }
+
+        let effectivePermissionMode = presetOverride?.permissionMode
+            ?? profileOverride?.permissionMode
+            ?? workspaceRulePreset?.permissionMode
+            ?? profilePreset?.permissionMode
+            ?? settings.permissionMode
+
+        let effectiveModelFlag: String?
+        if let presetOverride {
+            effectiveModelFlag = resolvedModelFlag(
+                for: presetOverride.modelChoice,
+                customName: presetOverride.customModelName
+            )
+        } else if let overrideChoice = profileOverride?.modelChoice {
+            effectiveModelFlag = resolvedModelFlag(for: overrideChoice, customName: nil)
+        } else if let workspaceRulePreset {
+            effectiveModelFlag = resolvedModelFlag(
+                for: workspaceRulePreset.modelChoice,
+                customName: workspaceRulePreset.customModelName
+            )
+        } else if let profilePreset {
+            effectiveModelFlag = resolvedModelFlag(
+                for: profilePreset.modelChoice,
+                customName: profilePreset.customModelName
+            )
+        } else {
+            effectiveModelFlag = resolvedModelFlag(
+                for: settings.modelChoice,
+                customName: settings.customModelName
+            )
+        }
+
+        let effectiveEffortLevel = presetOverride?.effortLevel
+            ?? profileOverride?.effortLevel
+            ?? workspaceRulePreset?.effortLevel
+            ?? profilePreset?.effortLevel
+            ?? settings.effortLevel
+
+        let effectiveRemoteControlMode = presetOverride?.remoteControlMode
+            ?? profileOverride?.remoteControlMode
+            ?? workspaceRulePreset?.remoteControlMode
+            ?? profilePreset?.remoteControlMode
+            ?? settings.remoteControlMode
+
+        let effectiveSafeMode = safeModeOverride
+            ?? presetOverride?.safeMode
+            ?? workspaceRulePreset?.safeMode
+            ?? profilePreset?.safeMode
+            ?? settings.safeModeOnLaunch
+
+        let effectiveBareMode = presetOverride?.bareMode
+            ?? workspaceRulePreset?.bareMode
+            ?? profilePreset?.bareMode
+            ?? settings.bareModeOnLaunch
+
+        let effectiveUseWorktree = presetOverride?.useWorktree
+            ?? workspaceRulePreset?.useWorktree
+            ?? profilePreset?.useWorktree
+            ?? settings.worktreeOnLaunch
+
+        let effectiveAutoCompact = presetOverride?.autoCompactMode
+            ?? workspaceRulePreset?.autoCompactMode
+            ?? profilePreset?.autoCompactMode
+            ?? settings.autoCompactMode
+
+        let effectiveOpenInDesktop = openInDesktopOverride
+            ?? presetOverride?.openInDesktop
+            ?? workspaceRulePreset?.openInDesktop
+            ?? profilePreset?.openInDesktop
+            ?? settings.openInClaudeDesktop
+
+        let effectiveSessionMode: ClaudeSessionMode
+        if resumeSessionIDOverride != nil {
+            effectiveSessionMode = .resumePicker
+        } else {
+            effectiveSessionMode = sessionModeOverride
+                ?? presetOverride?.sessionMode
+                ?? (workspaceRule?.autoContinue == true ? .continueLast : nil)
+                ?? workspaceRulePreset?.sessionMode
+                ?? profilePreset?.sessionMode
+                ?? settings.sessionMode
+        }
+
+        let trimmedFallback = settings.fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackFlag = trimmedFallback.isEmpty ? nil : trimmedFallback
+
+        let resolvedName = resolvedSessionName(
+            workingDirectory: resolvedWorkingDirectory,
+            profile: profile,
+            allowDiskIO: allowDiskIO
+        )
+        let trimmedPrompt = settings.appendSystemPrompt.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        let resolvedPrompt = trimmedPrompt.isEmpty ? nil : trimmedPrompt
+        let trimmedAgent = settings.customAgentName.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        let resolvedAgent = trimmedAgent.isEmpty ? nil : trimmedAgent
+        let additionalDirs = workspaceRule?.additionalDirectories ?? []
+
+        return ClaudeLaunchConfiguration(
+            workingDirectory: resolvedWorkingDirectory,
+            dangerouslySkipPermissions: effectivePermissionMode == .bypassPermissions,
+            continueLastSession: effectiveSessionMode == .continueLast,
+            additionalFlags: parsedFlags,
+            targetKind: targetKind,
+            realClaudeURL: resolvedRealClaudeURL,
+            permissionMode: effectivePermissionMode,
+            modelFlag: effectiveModelFlag,
+            fallbackModelFlag: fallbackFlag,
+            effortLevel: effectiveEffortLevel,
+            sessionMode: effectiveSessionMode,
+            forkSession: settings.forkSessionOnResume,
+            remoteControlMode: effectiveRemoteControlMode,
+            chromeMode: settings.chromeMode,
+            connectIDE: settings.connectIDEOnLaunch,
+            safeMode: effectiveSafeMode,
+            bareMode: effectiveBareMode,
+            verbose: settings.verboseOnLaunch,
+            useWorktree: effectiveUseWorktree,
+            prependRealClaudeDirToPathForDefault: prependRealClaudeDirForDefault,
+            resumeSessionID: resumeSessionIDOverride,
+            autoCompactMode: effectiveAutoCompact,
+            sessionName: resolvedName,
+            appendSystemPrompt: resolvedPrompt,
+            agentName: resolvedAgent,
+            additionalDirectories: additionalDirs,
+            openInDesktop: effectiveOpenInDesktop
+        )
+    }
+
+    private func resolvedSessionName(
+        workingDirectory: URL?,
+        profile: AccountProfile?,
+        allowDiskIO: Bool = true
+    ) -> String? {
+        switch settings.sessionNamingMode {
+        case .none:
+            return nil
+        case .custom:
+            let trimmed = settings.customSessionName.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+            return trimmed.isEmpty ? nil : trimmed
+        case .repoAndBranch:
+            let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+            let repoName: String
+            if let dirURL = workingDirectory {
+                let stdPath = dirURL.standardizedFileURL.path
+                if stdPath == homePath {
+                    repoName = "Home"
+                } else {
+                    let leaf = dirURL.lastPathComponent
+                    repoName = leaf.isEmpty ? shortenedPath(stdPath) : leaf
+                }
+            } else {
+                repoName = "Home"
+            }
+
+            let branch = workingDirectory.flatMap { dirURL -> String? in
+                let key = dirURL.standardizedFileURL.path
+                if let cachedEntry = cachedGitBranchByPath[key] {
+                    return cachedEntry ?? resolveUsageBranchName(for: dirURL, profile: profile, allowDiskIO: allowDiskIO)
+                }
+                if allowDiskIO {
+                    let resolved = Self.resolveGitBranchNameSync(in: dirURL)
+                    cachedGitBranchByPath[key] = resolved
+                    return resolved ?? resolveUsageBranchName(for: dirURL, profile: profile, allowDiskIO: true)
+                }
+                scheduleDirectoryMetadataProbeIfNeeded(for: dirURL)
+                return resolveUsageBranchName(for: dirURL, profile: profile, allowDiskIO: false)
+            }
+            if let branch, !branch.isEmpty {
+                return "\(repoName) (\(branch))"
+            }
+            return repoName
+        }
+    }
+
+    private nonisolated static func resolveGitBranchNameSync(in directoryURL: URL) -> String? {
+        let fileManager = FileManager.default
+        var current = directoryURL.standardizedFileURL
+        for _ in 0..<8 {
+            let headURL = current.appendingPathComponent(".git/HEAD", isDirectory: false)
+            var isDir: ObjCBool = false
+            if fileManager.fileExists(atPath: headURL.path, isDirectory: &isDir),
+               !isDir.boolValue,
+               let content = try? String(contentsOf: headURL, encoding: .utf8) {
+                let line = content
+                    .components(separatedBy: .newlines)
+                    .first?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let refPrefix = "ref: refs/heads/"
+                if line.hasPrefix(refPrefix) {
+                    let branch = String(line.dropFirst(refPrefix.count))
+                        .trimmingCharacters(in: CharacterSet(charactersIn: " "))
+                    if !branch.isEmpty,
+                       branch.rangeOfCharacter(from: .newlines) == nil,
+                       branch.rangeOfCharacter(from: .controlCharacters) == nil {
+                        return branch
+                    }
+                }
+                return nil
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                break
+            }
+            current = parent
+        }
+        return nil
+    }
+
+    private func scheduleDirectoryMetadataProbeIfNeeded(for directoryURL: URL) {
+        let stdURL = directoryURL.standardizedFileURL
+        let key = stdURL.path
+        guard !inFlightDirectoryProbes.contains(key) else { return }
+        inFlightDirectoryProbes.insert(key)
+
+        Task.detached(priority: .utility) { [weak self] in
+            var isDirectory: ObjCBool = false
+            let valid = FileManager.default.fileExists(atPath: key, isDirectory: &isDirectory) && isDirectory.boolValue
+            let branch = valid ? Self.resolveGitBranchNameSync(in: stdURL) : nil
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.inFlightDirectoryProbes.remove(key)
+                self.cachedDirectoryValidityByPath[key] = valid
+                self.cachedGitBranchByPath[key] = branch
+            }
+        }
+    }
+
+    public func refreshWorkingDirectoryMetadataAsync() {
+        var urlsToProbe: [URL] = []
+        if let dir = configuredWorkingDirectoryURL {
+            urlsToProbe.append(dir)
+        }
+        if let active = snapshot.activeProfile,
+           let overridePath = settings.override(for: active.name)?.workingDirectoryPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !overridePath.isEmpty {
+            let expanded = (overridePath as NSString).expandingTildeInPath
+            urlsToProbe.append(URL(fileURLWithPath: expanded, isDirectory: true))
+        }
+        for url in urlsToProbe {
+            let stdURL = url.standardizedFileURL
+            let key = stdURL.path
+            inFlightDirectoryProbes.insert(key)
+            Task.detached(priority: .utility) { [weak self] in
+                var isDirectory: ObjCBool = false
+                let valid = FileManager.default.fileExists(atPath: key, isDirectory: &isDirectory) && isDirectory.boolValue
+                let branch = valid ? Self.resolveGitBranchNameSync(in: stdURL) : nil
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.inFlightDirectoryProbes.remove(key)
+                    self.cachedDirectoryValidityByPath[key] = valid
+                    self.cachedGitBranchByPath[key] = branch
+                }
+            }
+        }
+    }
+
+    private func resolveUsageBranchName(
+        for directoryURL: URL,
+        profile: AccountProfile?,
+        allowDiskIO: Bool = true
+    ) -> String? {
+        let targetPath = allowDiskIO
+            ? directoryURL.resolvingSymlinksInPath().standardizedFileURL.path
+            : directoryURL.standardizedFileURL.path
+        let candidateSessions: [RecentClaudeSession]
+        if let profile, let profileSessions = usageByProfile[profile.name]?.recentSessions {
+            candidateSessions = profileSessions
+        } else {
+            candidateSessions = allRecentSessions.map(\.session)
+        }
+        for session in candidateSessions {
+            let sessionURL = URL(fileURLWithPath: session.workingDirectoryPath, isDirectory: true)
+            let sessionPath = allowDiskIO
+                ? sessionURL.resolvingSymlinksInPath().standardizedFileURL.path
+                : sessionURL.standardizedFileURL.path
+            if sessionPath == targetPath,
+               let branch = session.gitBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !branch.isEmpty,
+               branch.rangeOfCharacter(from: .newlines) == nil,
+               branch.rangeOfCharacter(from: .controlCharacters) == nil {
+                return branch
+            }
+        }
+        return nil
     }
 
     public var recommendedShellConfigFilename: String {
@@ -188,6 +708,8 @@ public final class AppViewModel {
     private var isRefreshing = false
     private var refreshPending = false
     private var activeVerificationCount = 0
+    @ObservationIgnored
+    private var inFlightDirectoryProbes: Set<String> = []
 
     public init(
         settings: AppSettings,
@@ -253,6 +775,8 @@ public final class AppViewModel {
 
     public func refreshAllMetadata() async {
         await performRefresh(verifyStaleMetadata: false)
+        let profilesSnapshot = snapshot.profiles
+        diagnosticsByProfile = await Self.inspectProfileDiagnosticsDetached(for: profilesSnapshot)
         await refreshMetadata(for: snapshot.profiles, forceVerify: true)
     }
 
@@ -264,12 +788,144 @@ public final class AppViewModel {
         }
     }
 
+    public func switchToNextAvailableProfile(
+        markCurrentCooldownDuration: String? = nil,
+        reason: String? = nil,
+        showHUD: Bool = true
+    ) async {
+        let now = Date()
+        let activeProfile = snapshot.activeProfile
+        let excluded: Set<String> = activeProfile.map { [$0.name] } ?? []
+        guard let target = bestAvailableProfile(excluding: excluded, now: now) else {
+            bannerNotice = "No other available accounts right now (others are in cooldown, disabled, or logged out)."
+            bannerNoticeIsSuccess = false
+            return
+        }
+
+        if let activeProfile,
+           !activeProfile.isSystemDefault,
+           !target.isSystemDefault {
+            let activeState = availabilityState(for: activeProfile, now: now)
+            if markCurrentCooldownDuration != nil || activeState.isCooldown {
+                bannerError = nil
+                bannerNotice = nil
+                bannerNoticeIsSuccess = false
+                isSwitchingProfile = target.name
+                defer { isSwitchingProfile = nil }
+
+                do {
+                    try pathSetupService.setDefaultModeBypass(false, paths: currentPaths)
+                    _ = try await service.failover(
+                        from: activeProfile.name,
+                        to: target.name,
+                        duration: markCurrentCooldownDuration,
+                        kind: "manual",
+                        reason: reason,
+                        paths: currentPaths,
+                        customManagerPath: settings.customManagerPath,
+                        preserveAuthEnvironment: settings.preserveAuthEnvironment
+                    )
+                    lastSwitchedProfile = target.name
+                    NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                    await performRefresh(verifyStaleMetadata: false)
+                    isSwitchingProfile = nil
+                    if showHUD {
+                        let hudLabel = displayTitle(for: snapshot.profiles.first(where: { $0.name == target.name }) ?? target)
+                        SwitchHUDController.shared.show(
+                            message: "Switched Claude Code → \(hudLabel)",
+                            screen: activeScreenProvider?()
+                        )
+                        dispatchSwitchNotificationDetached(profileName: hudLabel)
+                    }
+                    return
+                } catch {
+                    // Gracefully fall back to standard `use` when running against an older CLI binary without `failover`.
+                    isSwitchingProfile = nil
+                }
+            }
+        }
+
+        await switchToProfile(target.name, showHUD: showHUD)
+    }
+
+    public func markProfileCooldown(
+        _ profile: AccountProfile,
+        duration: String,
+        kind: String = "manual",
+        reason: String? = nil
+    ) async {
+        guard !profile.isSystemDefault else {
+            bannerError = "Cooldowns can only be managed on isolated claude-account profiles."
+            return
+        }
+        bannerError = nil
+        bannerNotice = nil
+        bannerNoticeIsSuccess = false
+        do {
+            try await service.setCooldown(
+                profile: profile.name,
+                duration: duration,
+                kind: kind,
+                reason: reason,
+                paths: currentPaths,
+                customManagerPath: settings.customManagerPath,
+                preserveAuthEnvironment: settings.preserveAuthEnvironment
+            )
+            await performRefresh(verifyStaleMetadata: false)
+            bannerNotice = "Marked '\(displayTitle(for: profile))' in cooldown for \(duration)."
+            bannerNoticeIsSuccess = true
+            onPopoverLayoutChanged?()
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func clearProfileCooldown(_ profile: AccountProfile) async {
+        guard !profile.isSystemDefault else { return }
+        bannerError = nil
+        bannerNotice = nil
+        bannerNoticeIsSuccess = false
+        do {
+            try await service.clearCooldown(
+                profile: profile.name,
+                paths: currentPaths,
+                customManagerPath: settings.customManagerPath,
+                preserveAuthEnvironment: settings.preserveAuthEnvironment
+            )
+            await performRefresh(verifyStaleMetadata: false)
+            bannerNotice = "Cleared cooldown for '\(displayTitle(for: profile))'."
+            bannerNoticeIsSuccess = true
+            onPopoverLayoutChanged?()
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
     public func cycleToNextProfile() {
-        let profiles = snapshot.profiles
+        let profiles = orderedProfiles
         guard !profiles.isEmpty else { return }
 
+        let now = Date()
+        let currentIndex = profiles.firstIndex(where: \.isActive)
+        if let start = currentIndex {
+            for step in 1..<profiles.count {
+                let candidate = profiles[(start + step) % profiles.count]
+                if availabilityState(for: candidate, now: now).isSelectableForAutoSwitch {
+                    Task { @MainActor [weak self] in
+                        await self?.switchToProfile(candidate.name, showHUD: true)
+                    }
+                    return
+                }
+            }
+        } else if let best = bestAvailableProfile(now: now) {
+            Task { @MainActor [weak self] in
+                await self?.switchToProfile(best.name, showHUD: true)
+            }
+            return
+        }
+
         let nextIndex: Int
-        if let currentIndex = profiles.firstIndex(where: \.isActive) {
+        if let currentIndex {
             nextIndex = (currentIndex + 1) % profiles.count
         } else {
             nextIndex = 0
@@ -282,11 +938,15 @@ public final class AppViewModel {
 
     public func switchAndOpenTerminal(
         _ profile: AccountProfile,
-        workingDirectoryOverride: URL? = nil
+        workingDirectoryOverride: URL? = nil,
+        sessionModeOverride: ClaudeSessionMode? = nil,
+        safeModeOverride: Bool? = nil
     ) async {
-        await switchAndOpenTerminal(
-            profile.name,
-            workingDirectoryOverride: workingDirectoryOverride
+        await performSwitchAndOpenTerminal(
+            name: profile.name,
+            workingDirectoryOverride: workingDirectoryOverride,
+            sessionModeOverride: sessionModeOverride,
+            safeModeOverride: safeModeOverride
         )
     }
 
@@ -294,43 +954,197 @@ public final class AppViewModel {
         _ name: String,
         workingDirectoryOverride: URL? = nil
     ) async {
+        await performSwitchAndOpenTerminal(
+            name: name,
+            workingDirectoryOverride: workingDirectoryOverride,
+            sessionModeOverride: nil,
+            safeModeOverride: nil
+        )
+    }
+
+    public func resumeRecentSession(_ session: RecentClaudeSession, for profile: AccountProfile) async {
+        let trimmedPath = session.workingDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirURL: URL?
+        if trimmedPath.isEmpty {
+            dirURL = nil
+        } else {
+            let expanded = (trimmedPath as NSString).expandingTildeInPath
+            dirURL = URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        await performSwitchAndOpenTerminal(
+            name: profile.name,
+            workingDirectoryOverride: dirURL,
+            sessionModeOverride: .resumePicker,
+            safeModeOverride: nil,
+            resumeSessionIDOverride: session.sessionId
+        )
+    }
+
+    public func launchWorkspace(path: String, fallbackProfile: AccountProfile? = nil) async {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            bannerError = "Workspace path cannot be empty."
+            return
+        }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let directoryURL = URL(fileURLWithPath: expanded, isDirectory: true)
+        let rule = settings.workspaceRule(for: expanded)
+
+        let targetProfile: AccountProfile?
+        if let preferredName = rule?.preferredProfileName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preferredName.isEmpty,
+           let matched = snapshot.profiles.first(where: { $0.name == preferredName }) {
+            targetProfile = matched
+        } else {
+            targetProfile = fallbackProfile ?? snapshot.activeProfile ?? orderedProfiles.first
+        }
+
+        guard let profile = targetProfile else {
+            bannerError = "No Claude account profile is available to launch."
+            return
+        }
+
+        await performSwitchAndOpenTerminal(
+            name: profile.name,
+            workingDirectoryOverride: directoryURL,
+            sessionModeOverride: nil,
+            safeModeOverride: nil
+        )
+    }
+
+    public func switchAndOpenWithPreset(_ profile: AccountProfile, preset: LaunchPreset) async {
+        await performSwitchAndOpenTerminal(
+            name: profile.name,
+            workingDirectoryOverride: nil,
+            sessionModeOverride: nil,
+            safeModeOverride: nil,
+            presetOverride: preset
+        )
+    }
+
+    public func switchAndOpenInDesktop(_ profile: AccountProfile) async {
+        await performSwitchAndOpenTerminal(
+            name: profile.name,
+            workingDirectoryOverride: nil,
+            sessionModeOverride: nil,
+            safeModeOverride: nil,
+            openInDesktopOverride: true
+        )
+    }
+
+    public func moveProfile(_ profile: AccountProfile, direction: Int) {
+        let allNames = orderedProfiles.map(\.name)
+        settings.moveProfileInOrder(named: profile.name, direction: direction, allProfileNames: allNames)
+        onPopoverLayoutChanged?()
+    }
+
+    public func exportConfigurationWithSavePanel() {
+        onRequestClosePopover?()
+        NSApp.activate(ignoringOtherApps: true)
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "ClaudeAccountBar-Settings.json"
+        panel.canCreateDirectories = true
+        panel.prompt = "Export Settings"
+        panel.message = "Export non-sensitive preferences, presets, profile aliases, and workspace rules."
+
+        let response = panel.runModal()
+        if response == .OK, let url = panel.url {
+            do {
+                let data = try settings.exportPortableConfigurationData()
+                try data.write(to: url, options: .atomic)
+                bannerError = nil
+                bannerNotice = "Exported configuration to \(url.lastPathComponent)."
+                bannerNoticeIsSuccess = true
+            } catch {
+                bannerError = "Could not export configuration: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func importConfigurationWithOpenPanel() {
+        onRequestClosePopover?()
+        NSApp.activate(ignoringOtherApps: true)
+
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import Settings"
+        panel.message = "Import a ClaudeAccountBar configuration JSON file."
+
+        let response = panel.runModal()
+        if response == .OK, let url = panel.url {
+            do {
+                let data = try Data(contentsOf: url)
+                try settings.importPortableConfigurationData(data)
+                hotKeyManager.setEnabled(settings.globalHotKeysEnabled)
+                restartWatcherIfNeeded()
+                bannerError = nil
+                bannerNotice = "Imported configuration from \(url.lastPathComponent)."
+                bannerNoticeIsSuccess = true
+                Task { @MainActor [weak self] in
+                    await self?.refresh()
+                }
+            } catch {
+                bannerError = "Could not import configuration: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func performSwitchAndOpenTerminal(
+        name: String,
+        workingDirectoryOverride: URL?,
+        sessionModeOverride: ClaudeSessionMode?,
+        safeModeOverride: Bool?,
+        resumeSessionIDOverride: String? = nil,
+        presetOverride: LaunchPreset? = nil,
+        openInDesktopOverride: Bool? = nil
+    ) async {
         bannerError = nil
         bannerNotice = nil
         bannerNoticeIsSuccess = false
 
         do {
-            let parsedFlags = try TerminalLauncher.parseAdditionalFlags(settings.additionalClaudeFlags)
-            let targetDirectory = workingDirectoryOverride ?? configuredWorkingDirectoryURL
-
             let existingProfile = snapshot.profiles.first(where: { $0.name == name })
+            let provisionalProfile = existingProfile ?? AccountProfile(
+                name: name,
+                configDir: currentPaths.profilesDirURL.appendingPathComponent(name, isDirectory: true),
+                createdAt: nil,
+                isActive: false,
+                index: 1,
+                storageKind: name == AccountProfile.systemDefaultName ? .systemDefault : .managed
+            )
+
+            _ = try resolvedLaunchConfiguration(
+                for: provisionalProfile,
+                workingDirectoryOverride: workingDirectoryOverride,
+                sessionModeOverride: sessionModeOverride,
+                safeModeOverride: safeModeOverride,
+                prependRealClaudeDirForDefault: true,
+                resumeSessionIDOverride: resumeSessionIDOverride,
+                presetOverride: presetOverride,
+                openInDesktopOverride: openInDesktopOverride
+            )
+
             let alreadyActive = snapshot.activeProfileName == name
                 && (existingProfile?.isActive ?? false)
             if !alreadyActive {
                 try await performSwitch(to: name, showHUD: true)
             }
 
-            let targetProfile = snapshot.profiles.first(where: { $0.name == name }) ?? existingProfile
-            let targetKind: ProfileStorageKind = targetProfile?.storageKind
-                ?? (name == AccountProfile.systemDefaultName ? .systemDefault : .managed)
-
-            let resolvedRealClaudeURL: URL?
-            if targetKind == .systemDefault {
-                resolvedRealClaudeURL = snapshot.realClaudeURL
-                    ?? service.checkHealth(
-                        paths: currentPaths,
-                        customManagerPath: settings.customManagerPath
-                    ).realClaudeURL
-            } else {
-                resolvedRealClaudeURL = snapshot.realClaudeURL
-            }
-
-            let configuration = ClaudeLaunchConfiguration(
-                workingDirectory: targetDirectory,
-                dangerouslySkipPermissions: settings.dangerouslySkipPermissions,
-                continueLastSession: settings.continueSessionOnLaunch,
-                additionalFlags: parsedFlags,
-                targetKind: targetKind,
-                realClaudeURL: resolvedRealClaudeURL
+            let targetProfile = snapshot.profiles.first(where: { $0.name == name }) ?? provisionalProfile
+            let configuration = try resolvedLaunchConfiguration(
+                for: targetProfile,
+                workingDirectoryOverride: workingDirectoryOverride,
+                sessionModeOverride: sessionModeOverride,
+                safeModeOverride: safeModeOverride,
+                prependRealClaudeDirForDefault: true,
+                resumeSessionIDOverride: resumeSessionIDOverride,
+                presetOverride: presetOverride,
+                openInDesktopOverride: openInDesktopOverride
             )
 
             try await terminalLauncher.launchClaudeSession(
@@ -340,8 +1154,8 @@ public final class AppViewModel {
                 configuration: configuration
             )
 
-            let displayLabel = targetProfile?.displayTitle ?? name
-            if let targetDirectory {
+            let displayLabel = displayTitle(for: targetProfile)
+            if let targetDirectory = configuration.workingDirectory {
                 bannerNotice = "Launched \(settings.preferredTerminal.displayName) for '\(displayLabel)' in \(shortenedPath(targetDirectory.path))."
             } else {
                 bannerNotice = "Launched \(settings.preferredTerminal.displayName) for '\(displayLabel)'."
@@ -397,14 +1211,20 @@ public final class AppViewModel {
 
     public func selectRecentWorkingDirectory(_ path: String) {
         settings.recordWorkingDirectory(path)
+        refreshWorkingDirectoryMetadataAsync()
     }
 
     public func clearWorkingDirectory() {
         settings.clearWorkingDirectory()
+        refreshWorkingDirectoryMetadataAsync()
     }
 
     public func removeRecentWorkingDirectory(_ path: String) {
         settings.removeRecentWorkingDirectory(path)
+    }
+
+    public func clearRecentWorkingDirectories() {
+        settings.clearRecentWorkingDirectories()
     }
 
     public func shortenedPath(_ path: String) -> String {
@@ -461,9 +1281,16 @@ public final class AppViewModel {
         }
     }
 
-    public func openSettings() {
+    public func openSettings(section: SettingsSidebarSection? = nil) {
+        if let section {
+            selectedSettingsSection = section
+        }
         onRequestClosePopover?()
-        onRequestOpenSettings?()
+        if let onRequestOpenSettingsSection {
+            onRequestOpenSettingsSection(section)
+        } else {
+            onRequestOpenSettings?()
+        }
     }
 
     public func openAddAccount() {
@@ -562,6 +1389,7 @@ public final class AppViewModel {
             )
             verifications.removeValue(forKey: name)
             usageByProfile.removeValue(forKey: name)
+            diagnosticsByProfile.removeValue(forKey: name)
             persistCachedIdentities()
             await refresh()
             bannerNotice = purge
@@ -591,6 +1419,7 @@ public final class AppViewModel {
             let reports = try configSyncService.syncAll(items: items, profiles: targets)
             let linkedCount = reports.values.reduce(0) { $0 + $1.linkedItems.count }
             let skippedCount = reports.values.reduce(0) { $0 + $1.skippedExistingItems.count }
+            diagnosticsByProfile = ClaudeAccountService.inspectProfileDiagnostics(for: snapshot.profiles)
             syncStatusMessage = "Synced \(linkedCount) link(s) across \(reports.count) profile(s); skipped \(skippedCount) existing local item(s)."
         } catch {
             syncStatusMessage = "Sync failed: \(error.localizedDescription)"
@@ -610,10 +1439,122 @@ public final class AppViewModel {
                 let removed = try configSyncService.removeManagedSymlinks(fromProfileDir: profile.configDir)
                 removedTotal += removed.count
             }
+            diagnosticsByProfile = ClaudeAccountService.inspectProfileDiagnostics(for: snapshot.profiles)
             syncStatusMessage = "Removed \(removedTotal) managed symlink(s). Local files were preserved."
         } catch {
             syncStatusMessage = "Cleanup failed: \(error.localizedDescription)"
         }
+    }
+
+    public func copyLaunchCommandPreview() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(launchCommandPreview, forType: .string)
+        bannerNotice = "Copied launch command to Clipboard."
+        bannerNoticeIsSuccess = true
+    }
+
+    public func runClaudeUpdateInTerminal() async {
+        await runMaintenanceActionInTerminal(.update)
+    }
+
+    public func runClaudeDoctorInTerminal() async {
+        await runMaintenanceActionInTerminal(.doctor)
+    }
+
+    private func runMaintenanceActionInTerminal(_ action: ClaudeMaintenanceAction) async {
+        bannerError = nil
+        bannerNotice = nil
+        bannerNoticeIsSuccess = false
+
+        let resolvedRealClaudeURL = snapshot.realClaudeURL
+            ?? service.checkHealth(
+                paths: currentPaths,
+                customManagerPath: settings.customManagerPath
+            ).realClaudeURL
+
+        do {
+            try await terminalLauncher.launchMaintenanceAction(
+                action,
+                terminal: settings.preferredTerminal,
+                realClaudeURL: resolvedRealClaudeURL
+            )
+            let verb = action == .update ? "update Claude Code" : "run claude doctor"
+            bannerNotice = "Opened \(settings.preferredTerminal.displayName) to \(verb)."
+            bannerNoticeIsSuccess = true
+            onRequestClosePopover?()
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func clearStaleAutoUpdateWarnings() {
+        bannerError = nil
+        bannerNotice = nil
+        bannerNoticeIsSuccess = false
+
+        do {
+            let removedCount = try ClaudeAccountService.clearFailedUpdateMarkers(for: snapshot.profiles)
+            diagnosticsByProfile = ClaudeAccountService.inspectProfileDiagnostics(for: snapshot.profiles)
+            if removedCount > 0 {
+                bannerNotice = "Cleared \(removedCount) stale auto-update alert(s)."
+                bannerNoticeIsSuccess = true
+            } else {
+                bannerNotice = "No failed auto-update markers found."
+                bannerNoticeIsSuccess = false
+            }
+            onPopoverLayoutChanged?()
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func suppressRemoteControlStartup() {
+        bannerError = nil
+        settings.remoteControlMode = .forceOff
+        bannerNotice = "Remote Control (/rc) suppressed at launch via --settings '{\"remoteControlAtStartup\":false}'."
+        bannerNoticeIsSuccess = true
+        onPopoverLayoutChanged?()
+    }
+
+    public func unlinkSettingsJSONToLocalCopy(for profile: AccountProfile) {
+        bannerError = nil
+        bannerNotice = nil
+        bannerNoticeIsSuccess = false
+
+        do {
+            let converted = try configSyncService.materializeIndependentCopy(
+                item: .settingsJSON,
+                inProfileDir: profile.configDir
+            )
+            diagnosticsByProfile = ClaudeAccountService.inspectProfileDiagnostics(for: snapshot.profiles)
+            if converted {
+                let message = "Converted settings.json for '\(profile.displayTitle)' to an independent copy."
+                syncStatusMessage = message
+                bannerNotice = message
+                bannerNoticeIsSuccess = true
+            } else {
+                let message = "settings.json for '\(profile.displayTitle)' is not a managed symlink."
+                syncStatusMessage = message
+                bannerNotice = message
+                bannerNoticeIsSuccess = false
+            }
+            onPopoverLayoutChanged?()
+        } catch {
+            syncStatusMessage = "Conversion failed: \(error.localizedDescription)"
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func linkState(for item: ConfigSyncItem, profile: AccountProfile) -> ConfigItemLinkState {
+        configSyncService.itemLinkState(item: item, inProfileDir: profile.configDir)
+    }
+
+    public func applyPreset(_ preset: LaunchPreset) {
+        settings.applyPreset(preset)
+        bannerNotice = "Applied preset '\(preset.name)'."
+        bannerNoticeIsSuccess = true
+        onPopoverLayoutChanged?()
     }
 
     public func copyPathExportSnippet() {
@@ -707,6 +1648,9 @@ public final class AppViewModel {
             if settings.syncGlobalConfigEnabled && !managed.isEmpty {
                 applyConfigSyncQuietly(profiles: managed)
             }
+
+            diagnosticsByProfile = await Self.inspectProfileDiagnosticsDetached(for: loaded.profiles)
+            refreshWorkingDirectoryMetadataAsync()
 
             if verifyStaleMetadata {
                 await refreshMetadata(for: loaded.profiles, forceVerify: false)
@@ -866,8 +1810,16 @@ public final class AppViewModel {
         )
     }
 
-    private func handleHotKey(_ action: HotKeyAction) {
-        let profiles = snapshot.profiles
+    private nonisolated static func inspectProfileDiagnosticsDetached(
+        for profiles: [AccountProfile]
+    ) async -> [String: ProfileDiagnostics] {
+        await Task.detached(priority: .utility) {
+            ClaudeAccountService.inspectProfileDiagnostics(for: profiles)
+        }.value
+    }
+
+    internal func handleHotKey(_ action: HotKeyAction) {
+        let profiles = orderedProfiles
         guard !profiles.isEmpty else { return }
 
         switch action {
@@ -909,7 +1861,12 @@ public final class AppViewModel {
         isSwitchingProfile = nil
 
         if showHUD {
-            let hudLabel = name == AccountProfile.systemDefaultName ? "Default (~/.claude)" : name
+            let hudLabel: String = {
+                if let switchedProfile = snapshot.profiles.first(where: { $0.name == name }) {
+                    return displayTitle(for: switchedProfile)
+                }
+                return name == AccountProfile.systemDefaultName ? "Default (~/.claude)" : name
+            }()
             SwitchHUDController.shared.show(
                 message: "Switched Claude Code → \(hudLabel)",
                 screen: activeScreenProvider?()
@@ -923,19 +1880,23 @@ public final class AppViewModel {
         }
     }
 
-    private func formatCommandForPreview(_ commandLine: String) -> String {
+    private func formatCommandForPreview(
+        _ commandLine: String,
+        workingDirectory: URL?,
+        realClaudeURL: URL?
+    ) -> String {
         var display = commandLine
         let shimQuoted = "'" + currentPaths.shimURL.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
         display = display.replacingOccurrences(of: shimQuoted, with: "claude")
         display = display.replacingOccurrences(of: currentPaths.shimURL.path, with: "claude")
 
-        if let realClaudeURL = snapshot.realClaudeURL {
-            let realQuoted = "'" + realClaudeURL.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        if let effectiveRealClaudeURL = realClaudeURL ?? snapshot.realClaudeURL {
+            let realQuoted = "'" + effectiveRealClaudeURL.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
             display = display.replacingOccurrences(of: realQuoted, with: "claude")
         }
 
         let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
-        if let dirURL = configuredWorkingDirectoryURL {
+        if let dirURL = workingDirectory {
             let fullDirPath = dirURL.standardizedFileURL.path
             let quotedDir = "'" + fullDirPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
             let prettyDir = shortenedPath(fullDirPath)
@@ -947,6 +1908,10 @@ public final class AppViewModel {
                 replacementDir = "'" + prettyDir.replacingOccurrences(of: "'", with: "'\\''") + "'"
             }
             display = display.replacingOccurrences(of: "cd \(quotedDir)", with: "cd \(replacementDir)")
+        }
+
+        // Preserve `--settings '{"remoteControlAtStartup":false}'` intact while shortening home paths.
+        if homePath.count > 1 {
             display = display.replacingOccurrences(of: homePath, with: "~")
         }
         return display

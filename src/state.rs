@@ -25,8 +25,14 @@ pub struct State {
     pub active: Option<String>,
     #[serde(default)]
     pub real_claude: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub handoffs: BTreeMap<String, HandoffSpec>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +45,75 @@ pub struct Profile {
         skip_serializing_if = "Option::is_none"
     )]
     imported_authentication: Option<ImportedAuthentication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub priority: i32,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ProfileSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown: Option<CooldownSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<u64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSchedule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_reset: Option<WeeklyResetSpec>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_5h_window: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeeklyResetSpec {
+    pub weekday: String,
+    pub hour: u32,
+    pub minute: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CooldownSpec {
+    pub until: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffSpec {
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_prompt: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_args: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +134,13 @@ impl Profile {
             config_dir,
             created_at,
             imported_authentication: None,
+            label: None,
+            priority: 0,
+            enabled: true,
+            schedule: None,
+            cooldown: None,
+            last_used_at: None,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -253,8 +335,21 @@ pub fn save(paths: &AppPaths, state: &State) -> Result<()> {
 }
 
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if dir.exists() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        current = dir.parent();
+    }
     fs::create_dir_all(path)
         .with_context(|| format!("failed to create directory {}", path.display()))?;
+    for dir in missing.into_iter().rev() {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to protect directory {}", dir.display()))?;
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .with_context(|| format!("failed to protect directory {}", path.display()))?;
     Ok(())
@@ -397,5 +492,61 @@ mod tests {
         let error = load_for_case_collision_resolution(&paths).unwrap_err();
 
         assert!(error.to_string().contains("failed to parse"));
+    }
+
+    #[test]
+    fn state_round_trip_preserves_unknown_extra_fields_and_compact_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(temp.path().join("config"), temp.path().join("data"));
+        let _lock = StateLock::acquire(&paths).unwrap();
+        fs::write(
+            &paths.state_file,
+            format!(
+                r#"{{"version":1,"active":"alpha","real_claude":null,"future_root_flag":true,"profiles":{{"alpha":{{"config_dir":"{}","created_at":100,"custom_swift_meta":{{"badge":"blue"}}}}}}}}"#,
+                paths.profile_dir("alpha").display()
+            ),
+        )
+        .unwrap();
+
+        let loaded = load(&paths).unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(
+            loaded.extra.get("future_root_flag"),
+            Some(&serde_json::json!(true))
+        );
+        let alpha = loaded.profiles.get("alpha").unwrap();
+        assert!(alpha.enabled);
+        assert_eq!(alpha.priority, 0);
+        assert_eq!(
+            alpha.extra.get("custom_swift_meta"),
+            Some(&serde_json::json!({"badge": "blue"}))
+        );
+
+        save(&paths, &loaded).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths.state_file).unwrap()).unwrap();
+        assert_eq!(raw["version"], 1);
+        assert_eq!(raw["future_root_flag"], true);
+        assert_eq!(raw["profiles"]["alpha"]["custom_swift_meta"]["badge"], "blue");
+        // Compact defaults omitted when unchanged
+        assert!(raw["profiles"]["alpha"].get("enabled").is_none());
+        assert!(raw["profiles"]["alpha"].get("priority").is_none());
+    }
+
+    #[test]
+    fn ensure_private_dir_tightens_newly_created_parent_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let profiles_dir = temp.path().join("data/profiles");
+        let leaf = profiles_dir.join("alpha");
+        ensure_private_dir(&leaf).unwrap();
+
+        assert_eq!(
+            fs::metadata(&profiles_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&leaf).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

@@ -59,6 +59,9 @@ public struct PathSetupService: Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
         let shell = (environment["SHELL"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if shell.hasSuffix("fish") {
+            return homeDirectory.appendingPathComponent(".config/fish/config.fish", isDirectory: false)
+        }
         if shell.hasSuffix("bash") {
             let bashrcURL = homeDirectory.appendingPathComponent(".bashrc", isDirectory: false)
             if FileManager.default.fileExists(atPath: bashrcURL.path) {
@@ -76,6 +79,7 @@ public struct PathSetupService: Sendable {
     ) throws -> PathSetupResult {
         let fm = FileManager.default
         let targetURL = targetStartupFileURL(environment: environment)
+        let isFish = targetURL.lastPathComponent == "config.fish"
         let resolvedBypassURL = bypassMarkerURL
             ?? shimDirURL.deletingLastPathComponent().appendingPathComponent(
                 Self.defaultBypassMarkerFilename,
@@ -85,7 +89,9 @@ public struct PathSetupService: Sendable {
         let escapedShim = Self.escapeForDoubleQuotes(rawShim)
         let rawBypass = resolvedBypassURL.path
         let escapedBypass = Self.escapeForDoubleQuotes(rawBypass)
-        let exportLine = "[ ! -f \"\(escapedBypass)\" ] && export PATH=\"\(escapedShim):$PATH\""
+        let exportLine = isFish
+            ? "if not test -f \"\(escapedBypass)\"; fish_add_path --prepend \"\(escapedShim)\"; end"
+            : "[ ! -f \"\(escapedBypass)\" ] && export PATH=\"\(escapedShim):$PATH\""
 
         let existingContents: String
         if fm.fileExists(atPath: targetURL.path) {
@@ -96,6 +102,7 @@ public struct PathSetupService: Sendable {
 
         if Self.hasConditionalExport(
             in: existingContents,
+            isFish: isFish,
             exactExportLine: exportLine,
             rawShim: rawShim,
             escapedShim: escapedShim,
@@ -112,6 +119,7 @@ public struct PathSetupService: Sendable {
         let updatedContents: String
         if let upgraded = Self.upgradingLegacyBlockIfPresent(
             in: existingContents,
+            isFish: isFish,
             replacementExportLine: exportLine,
             rawShim: rawShim,
             escapedShim: escapedShim
@@ -140,6 +148,7 @@ public struct PathSetupService: Sendable {
 
     private static func hasConditionalExport(
         in contents: String,
+        isFish: Bool,
         exactExportLine: String,
         rawShim: String,
         escapedShim: String,
@@ -156,10 +165,17 @@ public struct PathSetupService: Sendable {
             if trimmed == exactExportLine {
                 return true
             }
-            if trimmed.contains("[ ! -f"),
-               (trimmed.contains(rawBypass) || trimmed.contains(escapedBypass)),
-               trimmed.contains("PATH="),
-               (trimmed.contains(rawShim) || trimmed.contains(escapedShim)) {
+            if isFish {
+                if trimmed.contains("not test -f"),
+                   (trimmed.contains(rawBypass) || trimmed.contains(escapedBypass)),
+                   trimmed.contains("fish_add_path"),
+                   (trimmed.contains(rawShim) || trimmed.contains(escapedShim)) {
+                    return true
+                }
+            } else if trimmed.contains("[ ! -f"),
+                      (trimmed.contains(rawBypass) || trimmed.contains(escapedBypass)),
+                      trimmed.contains("PATH="),
+                      (trimmed.contains(rawShim) || trimmed.contains(escapedShim)) {
                 return true
             }
         }
@@ -169,6 +185,7 @@ public struct PathSetupService: Sendable {
 
     private static func upgradingLegacyBlockIfPresent(
         in contents: String,
+        isFish: Bool,
         replacementExportLine: String,
         rawShim: String,
         escapedShim: String
@@ -185,11 +202,20 @@ public struct PathSetupService: Sendable {
                 continue
             }
             let nextTrimmed = lines[idx + 1].trimmingCharacters(in: .whitespaces)
-            if !nextTrimmed.contains("[ ! -f"),
-               nextTrimmed.contains("PATH="),
-               (nextTrimmed.contains(rawShim)
-                || nextTrimmed.contains(escapedShim)
-                || nextTrimmed.contains("claude-account/bin")) {
+            if isFish {
+                if !nextTrimmed.contains("not test -f"),
+                   nextTrimmed.contains("fish_add_path"),
+                   (nextTrimmed.contains(rawShim)
+                    || nextTrimmed.contains(escapedShim)
+                    || nextTrimmed.contains("claude-account/bin")) {
+                    lines[idx + 1] = replacementExportLine
+                    didUpgrade = true
+                }
+            } else if !nextTrimmed.contains("[ ! -f"),
+                      nextTrimmed.contains("PATH="),
+                      (nextTrimmed.contains(rawShim)
+                       || nextTrimmed.contains(escapedShim)
+                       || nextTrimmed.contains("claude-account/bin")) {
                 lines[idx + 1] = replacementExportLine
                 didUpgrade = true
             }

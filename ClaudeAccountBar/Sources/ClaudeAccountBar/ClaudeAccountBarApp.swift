@@ -7,7 +7,7 @@ public enum ClaudeAccountBarEntryPoint {
     public static func main() {
         let arguments = CommandLine.arguments
         if arguments.contains("--version") {
-            print("ClaudeAccountBar 1.2.0")
+            print("ClaudeAccountBar 1.5.0")
             exit(0)
         }
 
@@ -70,6 +70,9 @@ public final class ClaudeAccountBarAppDelegate: NSObject, NSApplicationDelegate 
         viewModel.onRequestOpenSettings = { [weak settingsWindowController, weak statusBarController] in
             settingsWindowController?.show(activeScreen: statusBarController?.currentScreen)
         }
+        viewModel.onRequestOpenSettingsSection = { [weak settingsWindowController, weak statusBarController] section in
+            settingsWindowController?.show(section: section, activeScreen: statusBarController?.currentScreen)
+        }
         viewModel.onRequestOpenAddAccount = { [weak addAccountWindowController, weak statusBarController] in
             addAccountWindowController?.show(activeScreen: statusBarController?.currentScreen)
         }
@@ -95,14 +98,14 @@ public final class ClaudeAccountBarAppDelegate: NSObject, NSApplicationDelegate 
 
         if !isLaunchedAtLogin {
             DispatchQueue.main.async { [weak self] in
-                self?.statusBarController?.showPopover()
+                self?.openPrimaryInterfaceForCurrentMode()
             }
         }
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !isSelfTestExit {
-            statusBarController?.showPopover()
+            openPrimaryInterfaceForCurrentMode()
         }
         return true
     }
@@ -111,11 +114,32 @@ public final class ClaudeAccountBarAppDelegate: NSObject, NSApplicationDelegate 
         statusBarController?.invalidate()
     }
 
+    private func openPrimaryInterfaceForCurrentMode() {
+        if settings?.menuBarStyleMode == .menu {
+            settingsWindowController?.show(activeScreen: statusBarController?.currentScreen)
+        } else {
+            statusBarController?.showPopover()
+        }
+    }
+
+    @objc
+    private func openPreferencesFromMainMenu(_ sender: Any?) {
+        settingsWindowController?.show(activeScreen: statusBarController?.currentScreen)
+    }
+
     private func installMinimalResponderMainMenu() {
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
         let appSubmenu = NSMenu()
+        let preferencesItem = NSMenuItem(
+            title: "Preferences…",
+            action: #selector(openPreferencesFromMainMenu(_:)),
+            keyEquivalent: ","
+        )
+        preferencesItem.target = self
+        appSubmenu.addItem(preferencesItem)
+        appSubmenu.addItem(.separator())
         appSubmenu.addItem(
             NSMenuItem(
                 title: "Quit ClaudeAccountBar",

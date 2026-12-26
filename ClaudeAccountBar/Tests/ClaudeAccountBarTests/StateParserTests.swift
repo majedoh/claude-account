@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import os
@@ -1875,6 +1876,1809 @@ final class StateParserTests: XCTestCase {
         XCTAssertNil(preservedEnv["CLAUDE_SECURESTORAGE_CONFIG_DIR"])
         XCTAssertEqual(preservedEnv["ANTHROPIC_API_KEY"], "secret-api-key")
         XCTAssertEqual(preservedEnv["CLAUDE_ACCOUNT_PRESERVE_AUTH_ENV"], "1")
+    }
+
+    // MARK: - Wave 4 Custom Controls, Diagnostics, Link Materialization & Maintenance
+
+    func testTerminalLauncherStructuredCustomControlsAndMaintenanceCommands() async throws {
+        let root = try makeTempDirectory(prefix: "terminal-wave4")
+        let paths = ClaudeAccountPaths.resolve(customHomePath: root.path, environment: [:], homeDirectory: root)
+        let shimPath = paths.shimURL.path
+        let realDir = root.appendingPathComponent("official-bin", isDirectory: true)
+        let realClaude = realDir.appendingPathComponent("claude", isDirectory: false)
+        try makeExecutableFile(at: realClaude)
+        let workDir = root.appendingPathComponent("Client's Wave4 Repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let escapedWorkDir = workDir.path.replacingOccurrences(of: "'", with: "'\\''")
+
+        // 1. All ClaudePermissionMode values
+        let permissionExpectations: [(ClaudePermissionMode, [String])] = [
+            (.bypassPermissions, ["--dangerously-skip-permissions"]),
+            (.auto, ["--permission-mode", "auto"]),
+            (.acceptEdits, ["--permission-mode", "acceptEdits"]),
+            (.plan, ["--permission-mode", "plan"]),
+            (.dontAsk, ["--permission-mode", "dontAsk"]),
+            (.standard, [])
+        ]
+        for (mode, expectedArgs) in permissionExpectations {
+            XCTAssertEqual(mode.cliArguments, expectedArgs)
+            let config = ClaudeLaunchConfiguration(
+                dangerouslySkipPermissions: true,
+                permissionMode: mode
+            )
+            let cmd = try TerminalLauncher.buildClaudeCommandLine(
+                paths: paths,
+                isShimInPath: true,
+                configuration: config
+            )
+            let expectedCmd = expectedArgs.isEmpty
+                ? "'\(shimPath)'"
+                : "'\(shimPath)' " + expectedArgs.joined(separator: " ")
+            XCTAssertEqual(cmd, expectedCmd, "Mismatch for permission mode \(mode)")
+            let ghostty = try TerminalLauncher.buildGhosttyArguments(paths: paths, configuration: config)
+            XCTAssertEqual(ghostty, ["-e", shimPath] + expectedArgs)
+        }
+
+        // 2. Models (opus, sonnet, fable, haiku, custom slug), fallback model, and effort levels
+        XCTAssertNil(ClaudeModelChoice.defaultModel.cliValue)
+        XCTAssertNil(ClaudeModelChoice.custom.cliValue)
+        for choice in [ClaudeModelChoice.opus, .sonnet, .fable, .haiku] {
+            let cliValue = try XCTUnwrap(choice.cliValue)
+            let cmd = try TerminalLauncher.buildClaudeCommandLine(
+                paths: paths,
+                isShimInPath: true,
+                configuration: ClaudeLaunchConfiguration(modelFlag: cliValue)
+            )
+            XCTAssertEqual(cmd, "'\(shimPath)' --model \(cliValue)")
+        }
+
+        XCTAssertNil(ClaudeEffortLevel.defaultEffort.cliValue)
+        for effort in [ClaudeEffortLevel.low, .medium, .high, .xhigh, .max] {
+            let effortValue = try XCTUnwrap(effort.cliValue)
+            let cmd = try TerminalLauncher.buildClaudeCommandLine(
+                paths: paths,
+                isShimInPath: true,
+                configuration: ClaudeLaunchConfiguration(
+                    modelFlag: "claude-opus-4-6",
+                    fallbackModelFlag: "sonnet",
+                    effortLevel: effort
+                )
+            )
+            XCTAssertEqual(
+                cmd,
+                "'\(shimPath)' --model claude-opus-4-6 --fallback-model sonnet --effort \(effortValue)"
+            )
+        }
+
+        // 3. Session modes, fork-session, worktree, Chrome, IDE, safe, bare, verbose, remoteControlMode
+        let newForkIgnoredCmd = try TerminalLauncher.buildClaudeCommandLine(
+            paths: paths,
+            isShimInPath: true,
+            configuration: ClaudeLaunchConfiguration(
+                sessionMode: .newSession,
+                forkSession: true
+            )
+        )
+        XCTAssertEqual(newForkIgnoredCmd, "'\(shimPath)'")
+
+        let continueFullConfig = ClaudeLaunchConfiguration(
+            workingDirectory: workDir,
+            additionalFlags: ["--max-turns=12"],
+            permissionMode: .acceptEdits,
+            modelFlag: "fable",
+            fallbackModelFlag: "haiku",
+            effortLevel: .xhigh,
+            sessionMode: .continueLast,
+            forkSession: true,
+            remoteControlMode: .forceOff,
+            chromeMode: .enabled,
+            connectIDE: true,
+            safeMode: true,
+            bareMode: true,
+            verbose: true,
+            useWorktree: true
+        )
+        let continueCmd = try TerminalLauncher.buildClaudeCommandLine(
+            paths: paths,
+            isShimInPath: true,
+            configuration: continueFullConfig
+        )
+        XCTAssertEqual(
+            continueCmd,
+            "cd '\(escapedWorkDir)' && '\(shimPath)' --permission-mode acceptEdits --model fable --fallback-model haiku --effort xhigh --continue --fork-session --settings '{\"remoteControlAtStartup\":false}' --chrome --ide --safe-mode --bare --verbose --worktree --max-turns=12"
+        )
+
+        let continueGhostty = try TerminalLauncher.buildGhosttyArguments(
+            paths: paths,
+            configuration: continueFullConfig
+        )
+        XCTAssertEqual(
+            continueGhostty,
+            [
+                "--working-directory=\(workDir.path)",
+                "-e",
+                shimPath,
+                "--permission-mode", "acceptEdits",
+                "--model", "fable",
+                "--fallback-model", "haiku",
+                "--effort", "xhigh",
+                "--continue",
+                "--fork-session",
+                "--settings", "{\"remoteControlAtStartup\":false}",
+                "--chrome",
+                "--ide",
+                "--safe-mode",
+                "--bare",
+                "--verbose",
+                "--worktree",
+                "--max-turns=12"
+            ]
+        )
+
+        let resumeForceOnConfig = ClaudeLaunchConfiguration(
+            sessionMode: .resumePicker,
+            forkSession: true,
+            remoteControlMode: .forceOn,
+            chromeMode: .disabled
+        )
+        let resumeForceOnCmd = try TerminalLauncher.buildClaudeCommandLine(
+            paths: paths,
+            isShimInPath: true,
+            configuration: resumeForceOnConfig
+        )
+        XCTAssertEqual(
+            resumeForceOnCmd,
+            "'\(shimPath)' --resume --fork-session --remote-control --no-chrome"
+        )
+        let resumeForceOnGhostty = try TerminalLauncher.buildGhosttyArguments(
+            paths: paths,
+            configuration: resumeForceOnConfig
+        )
+        XCTAssertEqual(
+            resumeForceOnGhostty,
+            ["-e", shimPath, "--resume", "--fork-session", "--remote-control", "--no-chrome"]
+        )
+
+        // 4. Invalid custom/fallback model injection rejected via TerminalLaunchError.invalidFlag
+        for invalidModel in ["opus; rm -rf /", "$(whoami)", "sonnet && id", "haiku\nwhoami", "'opus'"] {
+            XCTAssertThrowsError(
+                try TerminalLauncher.buildClaudeCommandLine(
+                    paths: paths,
+                    isShimInPath: true,
+                    configuration: ClaudeLaunchConfiguration(modelFlag: invalidModel)
+                )
+            ) { error in
+                guard case TerminalLaunchError.invalidFlag = error else {
+                    XCTFail("Expected .invalidFlag for modelFlag '\(invalidModel)', got \(error)")
+                    return
+                }
+            }
+            XCTAssertThrowsError(
+                try TerminalLauncher.buildGhosttyArguments(
+                    paths: paths,
+                    configuration: ClaudeLaunchConfiguration(fallbackModelFlag: invalidModel)
+                )
+            ) { error in
+                guard case TerminalLaunchError.invalidFlag = error else {
+                    XCTFail("Expected .invalidFlag for fallbackModelFlag '\(invalidModel)', got \(error)")
+                    return
+                }
+            }
+        }
+
+        // 5. prependRealClaudeDirToPathForDefault: true for .systemDefault
+        let defaultPrependConfig = ClaudeLaunchConfiguration(
+            workingDirectory: workDir,
+            targetKind: .systemDefault,
+            realClaudeURL: realClaude,
+            permissionMode: .bypassPermissions,
+            remoteControlMode: .forceOff,
+            prependRealClaudeDirToPathForDefault: true
+        )
+        let defaultPrependCmd = try TerminalLauncher.buildClaudeCommandLine(
+            paths: paths,
+            isShimInPath: false,
+            configuration: defaultPrependConfig
+        )
+        XCTAssertEqual(
+            defaultPrependCmd,
+            "unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR; export PATH='\(realDir.path)':\"$PATH\"; cd '\(escapedWorkDir)' && '\(realClaude.path)' --dangerously-skip-permissions --settings '{\"remoteControlAtStartup\":false}'"
+        )
+
+        // 6. Maintenance commands (.update and .doctor)
+        let updateCmd = try TerminalLauncher.buildMaintenanceCommandLine(
+            action: .update,
+            realClaudeURL: realClaude
+        )
+        XCTAssertEqual(
+            updateCmd,
+            "unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR; export PATH='\(realDir.path)':\"$PATH\"; '\(realClaude.path)' update"
+        )
+        let doctorCmd = try TerminalLauncher.buildMaintenanceCommandLine(
+            action: .doctor,
+            realClaudeURL: realClaude
+        )
+        XCTAssertEqual(
+            doctorCmd,
+            "unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR; export PATH='\(realDir.path)':\"$PATH\"; '\(realClaude.path)' doctor"
+        )
+        XCTAssertThrowsError(
+            try TerminalLauncher.buildMaintenanceCommandLine(action: .update, realClaudeURL: nil)
+        ) { error in
+            guard case TerminalLaunchError.terminalLaunchFailed = error else {
+                XCTFail("Expected .terminalLaunchFailed when realClaudeURL is nil, got \(error)")
+                return
+            }
+        }
+
+        let mockRunner = MockSubprocessRunner()
+        let launcher = TerminalLauncher(runner: mockRunner)
+        try await launcher.launchMaintenanceAction(.doctor, terminal: .terminalApp, realClaudeURL: realClaude)
+        XCTAssertEqual(mockRunner.recordedCommands.count, 1)
+        let script = mockRunner.recordedCommands[0].arguments.last ?? ""
+        XCTAssertTrue(script.contains("unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR;"))
+        XCTAssertTrue(script.contains("doctor"))
+    }
+
+    func testClaudeAccountServiceDiagnosticsAndClearFailedUpdateMarkers() throws {
+        let root = try makeTempDirectory(prefix: "diagnostics-markers")
+        let defaultDir = root.appendingPathComponent("default-claude", isDirectory: true)
+        let workDir = root.appendingPathComponent("profiles/work", isDirectory: true)
+        let personalDir = root.appendingPathComponent("profiles/personal", isDirectory: true)
+        let cleanDir = root.appendingPathComponent("profiles/clean", isDirectory: true)
+        for dir in [defaultDir, workDir, personalDir, cleanDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        // Default profile: failed update marker + regular settings.json with remoteControlAtStartup: true
+        let defaultMarkerURL = defaultDir.appendingPathComponent(".last-update-result.json")
+        let failedMarkerJSON = """
+        {
+          "outcome": "failed",
+          "status": "install_failed",
+          "version_from": "2.1.325",
+          "timestamp": "2026-11-15T10:00:00Z"
+        }
+        """
+        try Data(failedMarkerJSON.utf8).write(to: defaultMarkerURL)
+        let defaultSettingsURL = defaultDir.appendingPathComponent("settings.json")
+        let defaultSettingsContent = #"{"remoteControlAtStartup":true,"theme":"dark"}"# + "\n"
+        try Data(defaultSettingsContent.utf8).write(to: defaultSettingsURL)
+
+        // Work managed profile: failed update marker + symlinked settings.json pointing to Default settings.json
+        let workMarkerURL = workDir.appendingPathComponent(".last-update-result.json")
+        let workFailedMarkerJSON = """
+        {
+          "outcome": "failed",
+          "status": "install_failed",
+          "version_from": "2.1.325",
+          "timestamp": 1763200000
+        }
+        """
+        try Data(workFailedMarkerJSON.utf8).write(to: workMarkerURL)
+        let workSettingsURL = workDir.appendingPathComponent("settings.json")
+        try FileManager.default.createSymbolicLink(at: workSettingsURL, withDestinationURL: defaultSettingsURL)
+
+        // Personal managed profile: success update marker + regular settings.json with remoteControlAtStartup: false
+        let personalMarkerURL = personalDir.appendingPathComponent(".last-update-result.json")
+        let successMarkerJSON = """
+        {
+          "outcome": "success",
+          "status": "up_to_date",
+          "version_from": "2.1.325",
+          "timestamp": "2026-11-15T11:00:00Z"
+        }
+        """
+        try Data(successMarkerJSON.utf8).write(to: personalMarkerURL)
+        let personalSettingsURL = personalDir.appendingPathComponent("settings.json")
+        let personalSettingsContent = #"{"remoteControlAtStartup":false}"# + "\n"
+        try Data(personalSettingsContent.utf8).write(to: personalSettingsURL)
+
+        let profiles = [
+            AccountProfile(
+                name: AccountProfile.systemDefaultName,
+                configDir: defaultDir,
+                createdAt: nil,
+                isActive: false,
+                index: 1,
+                storageKind: .systemDefault
+            ),
+            AccountProfile(
+                name: "work",
+                configDir: workDir,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                isActive: true,
+                index: 2,
+                storageKind: .managed
+            ),
+            AccountProfile(
+                name: "personal",
+                configDir: personalDir,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_100),
+                isActive: false,
+                index: 3,
+                storageKind: .managed
+            ),
+            AccountProfile(
+                name: "clean",
+                configDir: cleanDir,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_200),
+                isActive: false,
+                index: 4,
+                storageKind: .managed
+            )
+        ]
+
+        let initialDiagnostics = ClaudeAccountService.inspectProfileDiagnostics(for: profiles)
+        XCTAssertEqual(initialDiagnostics.count, 4)
+
+        let defaultDiag = try XCTUnwrap(initialDiagnostics[AccountProfile.systemDefaultName])
+        XCTAssertTrue(defaultDiag.lastUpdateFailed)
+        XCTAssertEqual(defaultDiag.lastUpdateOutcome, "failed")
+        XCTAssertEqual(defaultDiag.lastUpdateStatus, "install_failed")
+        XCTAssertEqual(defaultDiag.lastUpdateVersionFrom, "2.1.325")
+        XCTAssertEqual(defaultDiag.lastUpdateTimestamp, "2026-11-15T10:00:00Z")
+        XCTAssertTrue(defaultDiag.remoteControlAtStartupEnabled)
+        XCTAssertFalse(defaultDiag.isSettingsSymlinked)
+
+        let workDiag = try XCTUnwrap(initialDiagnostics["work"])
+        XCTAssertTrue(workDiag.lastUpdateFailed)
+        XCTAssertEqual(workDiag.lastUpdateOutcome, "failed")
+        XCTAssertEqual(workDiag.lastUpdateStatus, "install_failed")
+        XCTAssertEqual(workDiag.lastUpdateVersionFrom, "2.1.325")
+        XCTAssertEqual(workDiag.lastUpdateTimestamp, "1763200000")
+        XCTAssertTrue(workDiag.remoteControlAtStartupEnabled)
+        XCTAssertTrue(workDiag.isSettingsSymlinked)
+
+        let personalDiag = try XCTUnwrap(initialDiagnostics["personal"])
+        XCTAssertFalse(personalDiag.lastUpdateFailed)
+        XCTAssertEqual(personalDiag.lastUpdateOutcome, "success")
+        XCTAssertEqual(personalDiag.lastUpdateStatus, "up_to_date")
+        XCTAssertEqual(personalDiag.lastUpdateVersionFrom, "2.1.325")
+        XCTAssertFalse(personalDiag.remoteControlAtStartupEnabled)
+        XCTAssertFalse(personalDiag.isSettingsSymlinked)
+
+        let cleanDiag = try XCTUnwrap(initialDiagnostics["clean"])
+        XCTAssertFalse(cleanDiag.lastUpdateFailed)
+        XCTAssertNil(cleanDiag.lastUpdateOutcome)
+        XCTAssertNil(cleanDiag.lastUpdateStatus)
+        XCTAssertNil(cleanDiag.lastUpdateVersionFrom)
+        XCTAssertFalse(cleanDiag.remoteControlAtStartupEnabled)
+        XCTAssertFalse(cleanDiag.isSettingsSymlinked)
+
+        // Clear ONLY failed markers
+        let clearedCount = try ClaudeAccountService.clearFailedUpdateMarkers(for: profiles)
+        XCTAssertEqual(clearedCount, 2)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: defaultMarkerURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workMarkerURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: personalMarkerURL.path))
+        XCTAssertEqual(try String(contentsOf: personalMarkerURL, encoding: .utf8), successMarkerJSON)
+        XCTAssertEqual(try String(contentsOf: defaultSettingsURL, encoding: .utf8), defaultSettingsContent)
+        XCTAssertEqual(
+            (try FileManager.default.attributesOfItem(atPath: workSettingsURL.path)[.type] as? FileAttributeType),
+            .typeSymbolicLink
+        )
+        XCTAssertEqual(try String(contentsOf: personalSettingsURL, encoding: .utf8), personalSettingsContent)
+
+        let afterClearDiagnostics = ClaudeAccountService.inspectProfileDiagnostics(for: profiles)
+        XCTAssertFalse(try XCTUnwrap(afterClearDiagnostics[AccountProfile.systemDefaultName]).lastUpdateFailed)
+        XCTAssertTrue(try XCTUnwrap(afterClearDiagnostics[AccountProfile.systemDefaultName]).remoteControlAtStartupEnabled)
+        XCTAssertFalse(try XCTUnwrap(afterClearDiagnostics["work"]).lastUpdateFailed)
+        XCTAssertTrue(try XCTUnwrap(afterClearDiagnostics["work"]).remoteControlAtStartupEnabled)
+        XCTAssertTrue(try XCTUnwrap(afterClearDiagnostics["work"]).isSettingsSymlinked)
+        XCTAssertFalse(try XCTUnwrap(afterClearDiagnostics["personal"]).lastUpdateFailed)
+        XCTAssertEqual(try XCTUnwrap(afterClearDiagnostics["personal"]).lastUpdateOutcome, "success")
+
+        // Second clear removes 0
+        XCTAssertEqual(try ClaudeAccountService.clearFailedUpdateMarkers(for: profiles), 0)
+    }
+
+    func testConfigSyncServiceMaterializeIndependentCopyAndLinkStates() throws {
+        let root = try makeTempDirectory(prefix: "config-sync-wave4")
+        let globalDir = root.appendingPathComponent("global-claude", isDirectory: true)
+        let profileDir = root.appendingPathComponent("profile-work", isDirectory: true)
+        let externalDir = root.appendingPathComponent("external", isDirectory: true)
+        try FileManager.default.createDirectory(at: globalDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: profileDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+
+        let globalSettingsURL = globalDir.appendingPathComponent("settings.json")
+        let globalSettingsContent = "{\"remoteControlAtStartup\":true,\"theme\":\"solarized\"}\n"
+        try Data(globalSettingsContent.utf8).write(to: globalSettingsURL)
+
+        let globalSkillsDir = globalDir.appendingPathComponent("skills/review", isDirectory: true)
+        try FileManager.default.createDirectory(at: globalSkillsDir, withIntermediateDirectories: true)
+        try Data("# Review\n".utf8).write(to: globalSkillsDir.appendingPathComponent("SKILL.md"))
+
+        let localClaudeMDURL = profileDir.appendingPathComponent("CLAUDE.md")
+        try Data("# Local Only\n".utf8).write(to: localClaudeMDURL)
+
+        let externalCommandsDir = externalDir.appendingPathComponent("commands", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalCommandsDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: profileDir.appendingPathComponent("commands"),
+            withDestinationURL: externalCommandsDir
+        )
+
+        let syncService = ConfigSyncService(globalClaudeDir: globalDir)
+
+        // Verify itemLinkState across .notPresent, .independentCopy, .otherSymlink, .managedSymlink
+        XCTAssertEqual(syncService.itemLinkState(item: .settingsJSON, inProfileDir: profileDir), .notPresent)
+        XCTAssertEqual(syncService.itemLinkState(item: .agents, inProfileDir: profileDir), .notPresent)
+        XCTAssertEqual(syncService.itemLinkState(item: .claudeMD, inProfileDir: profileDir), .independentCopy)
+        XCTAssertEqual(syncService.itemLinkState(item: .commands, inProfileDir: profileDir), .otherSymlink)
+
+        _ = try syncService.sync(items: [.settingsJSON, .skills, .claudeMD, .commands], toProfileDir: profileDir)
+        XCTAssertEqual(syncService.itemLinkState(item: .settingsJSON, inProfileDir: profileDir), .managedSymlink)
+        XCTAssertEqual(syncService.itemLinkState(item: .skills, inProfileDir: profileDir), .managedSymlink)
+        XCTAssertEqual(syncService.itemLinkState(item: .claudeMD, inProfileDir: profileDir), .independentCopy)
+        XCTAssertEqual(syncService.itemLinkState(item: .commands, inProfileDir: profileDir), .otherSymlink)
+
+        // Non-managed entries return false cleanly
+        XCTAssertFalse(try syncService.materializeIndependentCopy(item: .agents, inProfileDir: profileDir))
+        XCTAssertFalse(try syncService.materializeIndependentCopy(item: .claudeMD, inProfileDir: profileDir))
+        XCTAssertFalse(try syncService.materializeIndependentCopy(item: .commands, inProfileDir: profileDir))
+
+        // Materialize managed symlink for settings.json into an independent regular file copy
+        let convertedSettings = try syncService.materializeIndependentCopy(item: .settingsJSON, inProfileDir: profileDir)
+        XCTAssertTrue(convertedSettings)
+        XCTAssertEqual(syncService.itemLinkState(item: .settingsJSON, inProfileDir: profileDir), .independentCopy)
+
+        let profileSettingsURL = profileDir.appendingPathComponent("settings.json")
+        let profileSettingsAttrs = try FileManager.default.attributesOfItem(atPath: profileSettingsURL.path)
+        XCTAssertEqual(profileSettingsAttrs[.type] as? FileAttributeType, .typeRegular)
+        XCTAssertEqual(try String(contentsOf: profileSettingsURL, encoding: .utf8), globalSettingsContent)
+
+        // Modifying the materialized independent copy leaves global ~/.claude/settings.json intact
+        try Data("{\"remoteControlAtStartup\":false}\n".utf8).write(to: profileSettingsURL)
+        XCTAssertEqual(try String(contentsOf: globalSettingsURL, encoding: .utf8), globalSettingsContent)
+
+        // Materialize managed directory symlink (skills/) into an independent directory copy
+        let convertedSkills = try syncService.materializeIndependentCopy(item: .skills, inProfileDir: profileDir)
+        XCTAssertTrue(convertedSkills)
+        XCTAssertEqual(syncService.itemLinkState(item: .skills, inProfileDir: profileDir), .independentCopy)
+        XCTAssertEqual(
+            try String(contentsOf: profileDir.appendingPathComponent("skills/review/SKILL.md"), encoding: .utf8),
+            "# Review\n"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: globalSkillsDir.appendingPathComponent("SKILL.md").path))
+
+        // Broken managed symlink throws ConfigSyncError.missingSymlinkTarget
+        let brokenAgentsSymlink = profileDir.appendingPathComponent("agents")
+        try FileManager.default.createSymbolicLink(
+            at: brokenAgentsSymlink,
+            withDestinationURL: globalDir.appendingPathComponent("agents", isDirectory: true)
+        )
+        XCTAssertThrowsError(
+            try syncService.materializeIndependentCopy(item: .agents, inProfileDir: profileDir)
+        ) { error in
+            guard case ConfigSyncError.missingSymlinkTarget(let item, _) = error else {
+                XCTFail("Expected .missingSymlinkTarget, got \(error)")
+                return
+            }
+            XCTAssertEqual(item, ConfigSyncItem.agents.rawValue)
+        }
+    }
+
+    func testAppSettingsWave4CustomControlsAndBidirectionalSync() async throws {
+        let root = try makeTempDirectory(prefix: "app-settings-wave4")
+        let launchAgentsDir = root.appendingPathComponent("LaunchAgents", isDirectory: true)
+        let fakeAppBundle = root.appendingPathComponent("ClaudeAccountBar.app", isDirectory: true)
+        try makeExecutableFile(at: fakeAppBundle.appendingPathComponent("Contents/MacOS/ClaudeAccountBar"))
+
+        let suiteName = "com.claudeaccountbar.tests.wave4.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+
+        try await MainActor.run {
+            guard let defaults = UserDefaults(suiteName: suiteName) else {
+                XCTFail("Failed to create isolated UserDefaults suite")
+                return
+            }
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            let loginItemService = LoginItemService(
+                launchAgentsDirURL: launchAgentsDir,
+                preferredAppBundleURL: fakeAppBundle
+            )
+            let settings = AppSettings(defaults: defaults, loginItemService: loginItemService)
+
+            // Verify Wave 4 launch control defaults
+            XCTAssertEqual(settings.permissionMode, .bypassPermissions)
+            XCTAssertTrue(settings.dangerouslySkipPermissions)
+            XCTAssertEqual(settings.modelChoice, .defaultModel)
+            XCTAssertEqual(settings.customModelName, "")
+            XCTAssertEqual(settings.fallbackModelName, "")
+            XCTAssertEqual(settings.effortLevel, .defaultEffort)
+            XCTAssertEqual(settings.sessionMode, .newSession)
+            XCTAssertFalse(settings.continueSessionOnLaunch)
+            XCTAssertFalse(settings.forkSessionOnResume)
+            XCTAssertEqual(settings.remoteControlMode, .followConfig)
+            XCTAssertEqual(settings.chromeMode, .defaultMode)
+            XCTAssertFalse(settings.connectIDEOnLaunch)
+            XCTAssertFalse(settings.safeModeOnLaunch)
+            XCTAssertFalse(settings.bareModeOnLaunch)
+            XCTAssertFalse(settings.verboseOnLaunch)
+            XCTAssertFalse(settings.worktreeOnLaunch)
+            XCTAssertEqual(settings.pinnedWorkingDirectoryPaths, [])
+            XCTAssertEqual(settings.customPresets, [])
+            XCTAssertEqual(settings.allPresets.count, 4)
+
+            // Bidirectional sync: permissionMode <-> dangerouslySkipPermissions
+            settings.permissionMode = .plan
+            XCTAssertFalse(settings.dangerouslySkipPermissions)
+            settings.dangerouslySkipPermissions = true
+            XCTAssertEqual(settings.permissionMode, .bypassPermissions)
+            settings.dangerouslySkipPermissions = false
+            XCTAssertEqual(settings.permissionMode, .standard)
+            settings.permissionMode = .auto
+            XCTAssertFalse(settings.dangerouslySkipPermissions)
+
+            // Bidirectional sync: sessionMode <-> continueSessionOnLaunch
+            settings.continueSessionOnLaunch = true
+            XCTAssertEqual(settings.sessionMode, .continueLast)
+            settings.sessionMode = .resumePicker
+            XCTAssertFalse(settings.continueSessionOnLaunch)
+            settings.sessionMode = .continueLast
+            XCTAssertTrue(settings.continueSessionOnLaunch)
+            settings.continueSessionOnLaunch = false
+            XCTAssertEqual(settings.sessionMode, .newSession)
+
+            // Pinned working directories toggle/remove
+            let repoA = root.appendingPathComponent("repo-a", isDirectory: true)
+            let repoB = root.appendingPathComponent("repo-b", isDirectory: true)
+            settings.togglePinnedWorkingDirectory("   ")
+            XCTAssertTrue(settings.pinnedWorkingDirectoryPaths.isEmpty)
+
+            settings.togglePinnedWorkingDirectory(repoA.path)
+            XCTAssertTrue(settings.isWorkingDirectoryPinned(repoA.path))
+            XCTAssertTrue(settings.isWorkingDirectoryPinned(repoA.path + "/."))
+            XCTAssertEqual(settings.pinnedWorkingDirectoryPaths, [repoA.standardizedFileURL.path])
+
+            settings.togglePinnedWorkingDirectory(repoB.path)
+            XCTAssertEqual(
+                settings.pinnedWorkingDirectoryPaths,
+                [repoA.standardizedFileURL.path, repoB.standardizedFileURL.path]
+            )
+
+            settings.togglePinnedWorkingDirectory(repoA.path + "/.")
+            XCTAssertFalse(settings.isWorkingDirectoryPinned(repoA.path))
+            XCTAssertEqual(settings.pinnedWorkingDirectoryPaths, [repoB.standardizedFileURL.path])
+
+            settings.removePinnedWorkingDirectory(repoB.path + "/.")
+            XCTAssertTrue(settings.pinnedWorkingDirectoryPaths.isEmpty)
+
+            settings.togglePinnedWorkingDirectory(repoA.path)
+
+            // Custom presets: saveCurrentAsPreset / applyPreset / deleteCustomPreset
+            XCTAssertNil(settings.saveCurrentAsPreset(name: "   "))
+
+            settings.permissionMode = .acceptEdits
+            settings.modelChoice = .custom
+            settings.customModelName = "claude-opus-4-6"
+            settings.fallbackModelName = "sonnet"
+            settings.effortLevel = .xhigh
+            settings.sessionMode = .resumePicker
+            settings.forkSessionOnResume = true
+            settings.remoteControlMode = .forceOff
+            settings.chromeMode = .enabled
+            settings.connectIDEOnLaunch = true
+            settings.safeModeOnLaunch = true
+            settings.bareModeOnLaunch = true
+            settings.verboseOnLaunch = true
+            settings.worktreeOnLaunch = true
+            settings.additionalClaudeFlags = "--max-turns=5"
+
+            let savedPreset = try XCTUnwrap(settings.saveCurrentAsPreset(name: "My Wave4 Preset"))
+            XCTAssertFalse(savedPreset.isBuiltIn)
+            XCTAssertEqual(savedPreset.name, "My Wave4 Preset")
+            XCTAssertEqual(savedPreset.permissionMode, .acceptEdits)
+            XCTAssertEqual(savedPreset.modelChoice, .custom)
+            XCTAssertEqual(savedPreset.customModelName, "claude-opus-4-6")
+            XCTAssertEqual(savedPreset.effortLevel, .xhigh)
+            XCTAssertEqual(savedPreset.sessionMode, .resumePicker)
+            XCTAssertEqual(savedPreset.remoteControlMode, .forceOff)
+            XCTAssertTrue(savedPreset.safeMode)
+            XCTAssertTrue(savedPreset.bareMode)
+            XCTAssertTrue(savedPreset.useWorktree)
+            XCTAssertEqual(settings.allPresets.count, 5)
+
+            // Apply built-in preset ("Deep Architecture")
+            let deepArchitecture = try XCTUnwrap(LaunchPreset.builtInPresets.first { $0.name == "Deep Architecture" })
+            settings.applyPreset(deepArchitecture)
+            XCTAssertEqual(settings.permissionMode, .plan)
+            XCTAssertFalse(settings.dangerouslySkipPermissions)
+            XCTAssertEqual(settings.modelChoice, .opus)
+            XCTAssertEqual(settings.effortLevel, .max)
+            XCTAssertEqual(settings.sessionMode, .newSession)
+            XCTAssertEqual(settings.remoteControlMode, .forceOff)
+            XCTAssertFalse(settings.safeModeOnLaunch)
+
+            // Profile launch overrides persistence
+            let workOverride = ProfileLaunchOverride(
+                profileName: "work",
+                workingDirectoryPath: repoB.path + "/.",
+                remoteControlMode: .forceOff,
+                modelChoice: .sonnet,
+                effortLevel: .high
+            )
+            settings.setOverride(workOverride, for: "work")
+            settings.setOverride(ProfileLaunchOverride(profileName: "empty-ignored"), for: "personal")
+            XCTAssertNil(settings.override(for: "personal"))
+
+            // Reload from UserDefaults and verify persistence
+            let reloaded = AppSettings(defaults: defaults, loginItemService: loginItemService)
+            XCTAssertEqual(reloaded.permissionMode, .plan)
+            XCTAssertFalse(reloaded.dangerouslySkipPermissions)
+            XCTAssertEqual(reloaded.modelChoice, .opus)
+            XCTAssertEqual(reloaded.effortLevel, .max)
+            XCTAssertEqual(reloaded.sessionMode, .newSession)
+            XCTAssertEqual(reloaded.pinnedWorkingDirectoryPaths, [repoA.standardizedFileURL.path])
+            XCTAssertEqual(reloaded.customPresets, [savedPreset])
+            XCTAssertEqual(reloaded.allPresets.count, 5)
+
+            let reloadedOverride = try XCTUnwrap(reloaded.override(for: "work"))
+            XCTAssertEqual(reloadedOverride.workingDirectoryPath, repoB.standardizedFileURL.path)
+            XCTAssertEqual(reloadedOverride.remoteControlMode, .forceOff)
+            XCTAssertEqual(reloadedOverride.modelChoice, .sonnet)
+            XCTAssertEqual(reloadedOverride.effortLevel, .high)
+
+            // Apply saved custom preset on reloaded settings
+            reloaded.applyPreset(savedPreset)
+            XCTAssertEqual(reloaded.permissionMode, .acceptEdits)
+            XCTAssertEqual(reloaded.modelChoice, .custom)
+            XCTAssertEqual(reloaded.customModelName, "claude-opus-4-6")
+            XCTAssertEqual(reloaded.effortLevel, .xhigh)
+            XCTAssertEqual(reloaded.sessionMode, .resumePicker)
+            XCTAssertTrue(reloaded.safeModeOnLaunch)
+            XCTAssertTrue(reloaded.bareModeOnLaunch)
+            XCTAssertTrue(reloaded.worktreeOnLaunch)
+
+            // Deleting a built-in preset is a no-op; deleting custom preset removes it
+            reloaded.deleteCustomPreset(id: deepArchitecture.id)
+            XCTAssertEqual(reloaded.allPresets.count, 5)
+            reloaded.deleteCustomPreset(id: savedPreset.id)
+            XCTAssertTrue(reloaded.customPresets.isEmpty)
+            XCTAssertEqual(reloaded.allPresets.count, 4)
+
+            // Removing override clears it
+            reloaded.setOverride(nil, for: "work")
+            XCTAssertNil(reloaded.override(for: "work"))
+
+            // Reset launch controls back to Wave 4 defaults
+            reloaded.remoteControlMode = .forceOn
+            reloaded.resetLaunchControlsToDefaults()
+            XCTAssertEqual(reloaded.permissionMode, .bypassPermissions)
+            XCTAssertTrue(reloaded.dangerouslySkipPermissions)
+            XCTAssertEqual(reloaded.modelChoice, .defaultModel)
+            XCTAssertEqual(reloaded.customModelName, "")
+            XCTAssertEqual(reloaded.fallbackModelName, "")
+            XCTAssertEqual(reloaded.effortLevel, .defaultEffort)
+            XCTAssertEqual(reloaded.sessionMode, .newSession)
+            XCTAssertFalse(reloaded.continueSessionOnLaunch)
+            XCTAssertFalse(reloaded.forkSessionOnResume)
+            XCTAssertEqual(reloaded.remoteControlMode, .followConfig)
+            XCTAssertEqual(reloaded.chromeMode, .defaultMode)
+            XCTAssertFalse(reloaded.connectIDEOnLaunch)
+            XCTAssertFalse(reloaded.safeModeOnLaunch)
+            XCTAssertFalse(reloaded.bareModeOnLaunch)
+            XCTAssertFalse(reloaded.verboseOnLaunch)
+            XCTAssertFalse(reloaded.worktreeOnLaunch)
+            XCTAssertEqual(reloaded.additionalClaudeFlags, "")
+
+            // Legacy v1.2.0 UserDefaults migration when new keys are absent
+            defaults.removePersistentDomain(forName: suiteName)
+            defaults.set(false, forKey: "ClaudeAccountBar.dangerouslySkipPermissions")
+            defaults.set(true, forKey: "ClaudeAccountBar.continueSessionOnLaunch")
+            let migrated = AppSettings(defaults: defaults, loginItemService: loginItemService)
+            XCTAssertFalse(migrated.dangerouslySkipPermissions)
+            XCTAssertEqual(migrated.permissionMode, .standard)
+            XCTAssertTrue(migrated.continueSessionOnLaunch)
+            XCTAssertEqual(migrated.sessionMode, .continueLast)
+        }
+    }
+
+    // MARK: - Wave 5 (v1.4.0) Telemetry Modes, Resume, Smart Workspaces & Portable Backup
+
+    func testUsageDisplayModesAndNo5hLimitFormatting() throws {
+        let now = Date(timeIntervalSince1970: 1_763_200_000)
+
+        // 1. Default AccountUsageSummary properties + Wave 4 JSON backward compatibility
+        let defaultSummary = AccountUsageSummary(
+            turns5h: 0,
+            tokens5h: 0,
+            turns24h: 0,
+            tokens24h: 0,
+            totalHistoricalMessages: 0,
+            windowResetAt: nil,
+            lastActiveAt: nil,
+            loadFraction: 0,
+            loadLevel: .fresh,
+            computedAt: now
+        )
+        XCTAssertEqual(defaultSummary.turns7d, 0)
+        XCTAssertEqual(defaultSummary.tokens7d, 0)
+        XCTAssertEqual(defaultSummary.totalSessions, 0)
+        XCTAssertNil(defaultSummary.topModelName)
+        XCTAssertEqual(defaultSummary.recentSessions, [])
+        XCTAssertNil(defaultSummary.latestSession)
+
+        let legacySummaryJSON = """
+        {
+          "turns5h": 2,
+          "tokens5h": 1500,
+          "turns24h": 5,
+          "tokens24h": 4200,
+          "totalHistoricalMessages": 80,
+          "loadFraction": 0.1,
+          "loadLevel": "light"
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(AccountUsageSummary.self, from: Data(legacySummaryJSON.utf8))
+        XCTAssertEqual(decodedLegacy.turns7d, 0)
+        XCTAssertEqual(decodedLegacy.tokens7d, 0)
+        XCTAssertEqual(decodedLegacy.totalSessions, 0)
+        XCTAssertNil(decodedLegacy.topModelName)
+        XCTAssertEqual(decodedLegacy.recentSessions, [])
+
+        // 2. RecentClaudeSession validation & formatters
+        XCTAssertTrue(RecentClaudeSession.isValidSessionIdentifier("sess-123_ABC"))
+        XCTAssertTrue(RecentClaudeSession.isValidSessionIdentifier("a"))
+        XCTAssertTrue(RecentClaudeSession.isValidSessionIdentifier(String(repeating: "x", count: 128)))
+
+        for invalidID in ["", "-leading", String(repeating: "x", count: 129), "bad;id", "has space", "bad/slash", "$(id)", "café"] {
+            XCTAssertFalse(
+                RecentClaudeSession.isValidSessionIdentifier(invalidID),
+                "Expected isValidSessionIdentifier(\(invalidID)) to be false"
+            )
+        }
+
+        XCTAssertEqual(RecentClaudeSession.formatModelDisplayName("claude-opus-5-5"), "Opus 5.5")
+        XCTAssertEqual(RecentClaudeSession.formatModelDisplayName("claude-fable-5-1"), "Fable 5.1")
+        XCTAssertEqual(RecentClaudeSession.formatModelDisplayName("claude-sonnet-5-5"), "Sonnet 5.5")
+        XCTAssertEqual(RecentClaudeSession.formatModelDisplayName("claude-haiku-4-5-20251001"), "Haiku 4.5")
+        XCTAssertEqual(RecentClaudeSession.formatModelDisplayName("claude-opus-4-6[1m]"), "Opus 4.6")
+        XCTAssertEqual(RecentClaudeSession.formatModelDisplayName("sonnet"), "Sonnet")
+        XCTAssertNil(RecentClaudeSession.formatModelDisplayName(nil))
+        XCTAssertNil(RecentClaudeSession.formatModelDisplayName("   "))
+        XCTAssertNil(RecentClaudeSession.formatModelDisplayName("<synthetic>"))
+
+        XCTAssertEqual(RecentClaudeSession.formatRelativeAge(from: now.addingTimeInterval(-30), now: now), "just now")
+        XCTAssertEqual(RecentClaudeSession.formatRelativeAge(from: now.addingTimeInterval(-240), now: now), "4m ago")
+        XCTAssertEqual(RecentClaudeSession.formatRelativeAge(from: now.addingTimeInterval(-7_200), now: now), "2h ago")
+        XCTAssertEqual(RecentClaudeSession.formatRelativeAge(from: now.addingTimeInterval(-3 * 86_400), now: now), "3d ago")
+
+        let sessionWithBranch = RecentClaudeSession(
+            sessionId: "sess-101",
+            workingDirectoryPath: "/tmp/claude-account",
+            projectName: "claude-account",
+            gitBranch: "main",
+            modelName: "claude-opus-5-5",
+            lastActiveAt: now.addingTimeInterval(-240),
+            turnCount: 3
+        )
+        XCTAssertEqual(sessionWithBranch.id, "sess-101")
+        XCTAssertEqual(sessionWithBranch.compactBreadcrumb(now: now), "claude-account · main · 4m ago")
+
+        let sessionWithoutBranch = RecentClaudeSession(
+            sessionId: "sess-102",
+            workingDirectoryPath: "/tmp/sandbox",
+            projectName: "sandbox",
+            gitBranch: "   ",
+            modelName: nil,
+            lastActiveAt: now.addingTimeInterval(-7_200),
+            turnCount: 1
+        )
+        XCTAssertEqual(sessionWithoutBranch.compactBreadcrumb(now: now), "sandbox · 2h ago")
+
+        // 3. Fresh / Unlimited formatting across UsageDisplayMode
+        XCTAssertEqual(defaultSummary.primarySummaryText(for: .activityAndWorkspace, now: now), "Unlimited · Ready")
+        XCTAssertNil(defaultSummary.secondarySummaryText(for: .activityAndWorkspace, now: now))
+        XCTAssertEqual(defaultSummary.primarySummaryText(for: .dailyAndWeeklyVolume, now: now), "Ready · 0 tok (7d)")
+        XCTAssertNil(defaultSummary.secondarySummaryText(for: .dailyAndWeeklyVolume, now: now))
+        XCTAssertNil(defaultSummary.primarySummaryText(for: .minimalIdentity, now: now))
+        XCTAssertNil(defaultSummary.secondarySummaryText(for: .minimalIdentity, now: now))
+        XCTAssertEqual(defaultSummary.primarySummaryText(for: .rolling5hWindow, now: now), "Ready · 0 turns (5h)")
+
+        // 4. Idle today with 7d activity
+        let weeklyOnlySummary = AccountUsageSummary(
+            turns5h: 0,
+            tokens5h: 0,
+            turns24h: 0,
+            tokens24h: 0,
+            totalHistoricalMessages: 250,
+            windowResetAt: nil,
+            lastActiveAt: now.addingTimeInterval(-2 * 86_400),
+            loadFraction: 0,
+            loadLevel: .fresh,
+            computedAt: now,
+            turns7d: 14,
+            tokens7d: 64_500,
+            totalSessions: 9,
+            topModelName: nil,
+            recentSessions: [sessionWithoutBranch]
+        )
+        XCTAssertEqual(weeklyOnlySummary.primarySummaryText(for: .activityAndWorkspace, now: now), "7d: 64.5K tok")
+        XCTAssertNil(weeklyOnlySummary.secondarySummaryText(for: .activityAndWorkspace, now: now))
+        XCTAssertEqual(weeklyOnlySummary.primarySummaryText(for: .dailyAndWeeklyVolume, now: now), "Idle today · 7d: 64.5K tok")
+        XCTAssertEqual(weeklyOnlySummary.secondarySummaryText(for: .dailyAndWeeklyVolume, now: now), "9 sessions")
+
+        // 5. Active today + 7d + top model + recent session across all 4 display modes
+        let activeSummary = AccountUsageSummary(
+            turns5h: 4,
+            tokens5h: 18_500,
+            turns24h: 7,
+            tokens24h: 32_400,
+            totalHistoricalMessages: 900,
+            windowResetAt: now.addingTimeInterval(75 * 60),
+            lastActiveAt: now.addingTimeInterval(-240),
+            loadFraction: 0.2,
+            loadLevel: .light,
+            computedAt: now,
+            turns7d: 25,
+            tokens7d: 145_000,
+            totalSessions: 14,
+            topModelName: "claude-opus-5-5",
+            recentSessions: [sessionWithBranch, sessionWithoutBranch]
+        )
+        XCTAssertEqual(activeSummary.latestSession, sessionWithBranch)
+
+        let activityPrimary = try XCTUnwrap(activeSummary.primarySummaryText(for: .activityAndWorkspace, now: now))
+        let activitySecondary = try XCTUnwrap(activeSummary.secondarySummaryText(for: .activityAndWorkspace, now: now))
+        let activityTooltip = activeSummary.tooltip(for: .activityAndWorkspace, now: now)
+        XCTAssertEqual(activityPrimary, "Today: 7 turns · 32.4K tok")
+        XCTAssertEqual(activitySecondary, "Opus 5.5")
+        XCTAssertFalse(activityPrimary.contains("(5h)"))
+        XCTAssertFalse(activityPrimary.contains("resets in"))
+        XCTAssertFalse(activitySecondary.contains("(5h)"))
+        XCTAssertFalse(activitySecondary.contains("resets in"))
+        XCTAssertFalse(activityTooltip.contains("(5h)"))
+        XCTAssertFalse(activityTooltip.contains("5h window"))
+        XCTAssertFalse(activityTooltip.contains("resets in"))
+        XCTAssertTrue(activityTooltip.contains("Today (24h): 7 turns, 32.4K tokens"))
+        XCTAssertTrue(activityTooltip.contains("7-day volume: 25 turns, 145K tokens"))
+        XCTAssertTrue(activityTooltip.contains("Top model: Opus 5.5"))
+        XCTAssertTrue(activityTooltip.contains("Latest workspace: claude-account · main · 4m ago"))
+        XCTAssertTrue(activityTooltip.contains("All-time: 14 sessions · 900 messages"))
+
+        let volumePrimary = try XCTUnwrap(activeSummary.primarySummaryText(for: .dailyAndWeeklyVolume, now: now))
+        let volumeSecondary = try XCTUnwrap(activeSummary.secondarySummaryText(for: .dailyAndWeeklyVolume, now: now))
+        let volumeTooltip = activeSummary.tooltip(for: .dailyAndWeeklyVolume, now: now)
+        XCTAssertEqual(volumePrimary, "Today: 32.4K tok · 7d: 145K tok")
+        XCTAssertEqual(volumeSecondary, "Opus 5.5")
+        XCTAssertFalse(volumePrimary.contains("5h"))
+        XCTAssertFalse(volumeTooltip.contains("5h"))
+        XCTAssertFalse(volumeTooltip.contains("resets in"))
+
+        XCTAssertNil(activeSummary.primarySummaryText(for: .minimalIdentity, now: now))
+        XCTAssertNil(activeSummary.secondarySummaryText(for: .minimalIdentity, now: now))
+        XCTAssertFalse(activeSummary.tooltip(for: .minimalIdentity, now: now).contains("(5h)"))
+
+        XCTAssertEqual(activeSummary.primarySummaryText(for: .rolling5hWindow, now: now), "4 turns · 18.5K tok (5h)")
+        XCTAssertEqual(activeSummary.secondarySummaryText(for: .rolling5hWindow, now: now), "resets in 1h 15m")
+        let rollingTooltip = activeSummary.tooltip(for: .rolling5hWindow, now: now)
+        XCTAssertTrue(rollingTooltip.contains("5h window: 4 turns, 18.5K tokens (resets in 1h 15m)"))
+    }
+
+    func testLocalUsageServiceExtracts7DayVolumeTopModelAndRecentSessionsWithoutPromptParsing() async throws {
+        let configDir = try makeTempDirectory(prefix: "local-usage-wave5")
+        let repoADir = configDir.appendingPathComponent("projects/repo-a", isDirectory: true)
+        let repoBDir = configDir.appendingPathComponent("projects/repo-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoADir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoBDir, withIntermediateDirectories: true)
+
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        let dayFormatter = DateFormatter()
+        dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dayFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        dayFormatter.dateFormat = "yyyy-MM-dd"
+        let todayDay = dayFormatter.string(from: now)
+
+        let statsJSON = """
+        {
+          "totalSessions": 42,
+          "totalMessages": 1350,
+          "dailyActivity": [
+            { "date": "\(todayDay)", "messageCount": 19, "sessionCount": 3 }
+          ],
+          "dailyModelTokens": [
+            { "date": "\(todayDay)", "tokensByModel": { "claude-haiku-4-5-20251001": 500 } }
+          ],
+          "modelUsage": {
+            "claude-haiku-4-5-20251001": {
+              "inputTokens": 400,
+              "outputTokens": 100,
+              "cacheReadInputTokens": 0,
+              "cacheCreationInputTokens": 0
+            }
+          }
+        }
+        """
+        try Data(statsJSON.utf8).write(to: configDir.appendingPathComponent("stats-cache.json"))
+
+        let secretPromptAlpha = "CONFIDENTIAL_USER_PROMPT_ALPHA_DO_NOT_LEAK"
+        let secretPromptBeta = "CONFIDENTIAL_ASSISTANT_BODY_BETA_DO_NOT_LEAK"
+
+        func writeTranscript(
+            to url: URL,
+            lines: [String],
+            modDate: Date
+        ) throws {
+            let content = lines.joined(separator: "\n") + "\n"
+            try Data(content.utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: modDate], ofItemAtPath: url.path)
+        }
+
+        // sess-01 (2 turns, Opus 5.5 = 15,000 tokens, latest at now - 600s)
+        let sess01URL = repoADir.appendingPathComponent("sess-01.jsonl")
+        try writeTranscript(
+            to: sess01URL,
+            lines: [
+                #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-1200)))","sessionId":"sess-01","cwd":"/tmp/ws/repo-a","gitBranch":"main","prompt":"\#(secretPromptAlpha)","message":{"role":"user","content":"\#(secretPromptBeta)","model":"claude-opus-5-5","usage":{"input_tokens":4000,"output_tokens":1000}}}"#,
+                #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-600)))","sessionId":"sess-01","cwd":"/tmp/ws/repo-a","gitBranch":"main","message":{"role":"assistant","content":"\#(secretPromptBeta)","model":"claude-opus-5-5","usage":{"input_tokens":7000,"output_tokens":2000,"cache_creation_input_tokens":500,"cache_read_input_tokens":500}}}"#
+            ],
+            modDate: now.addingTimeInterval(-600)
+        )
+
+        // sess-02 (1 turn, Sonnet 5.5 = 2,000 tokens, now - 1,800s)
+        let sess02URL = repoADir.appendingPathComponent("sess-02.jsonl")
+        try writeTranscript(
+            to: sess02URL,
+            lines: [
+                #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-1800)))","sessionId":"sess-02","cwd":"/tmp/ws/repo-a-feature","gitBranch":"feat/wave5","message":{"model":"claude-sonnet-5-5","content":"\#(secretPromptAlpha)","usage":{"input_tokens":1500,"output_tokens":500}}}"#
+            ],
+            modDate: now.addingTimeInterval(-1800)
+        )
+
+        // sess-03 (1 turn, Sonnet 5.5 = 3,000 tokens, now - 3d)
+        let sess03URL = repoADir.appendingPathComponent("sess-03.jsonl")
+        try writeTranscript(
+            to: sess03URL,
+            lines: [
+                #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-3 * 86_400)))","sessionId":"sess-03","cwd":"/tmp/ws/repo-a-fix","gitBranch":"fix/ci","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":2000,"output_tokens":1000}}}"#
+            ],
+            modDate: now.addingTimeInterval(-3 * 86_400)
+        )
+
+        // sess-04 (1 turn, Opus 5.5 = 4,000 tokens, newest at now - 300s)
+        let sess04URL = repoBDir.appendingPathComponent("sess-04.jsonl")
+        try writeTranscript(
+            to: sess04URL,
+            lines: [
+                #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-300)))","sessionId":"sess-04","cwd":"/tmp/ws/repo-b","gitBranch":"develop","message":{"model":"claude-opus-5-5","usage":{"input_tokens":3000,"output_tokens":1000}}}"#
+            ],
+            modDate: now.addingTimeInterval(-300)
+        )
+
+        // sess-05 (1 turn, Haiku 4.5 = 1,500 tokens, now - 3,600s)
+        let sess05URL = repoBDir.appendingPathComponent("sess-05.jsonl")
+        try writeTranscript(
+            to: sess05URL,
+            lines: [
+                #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-3600)))","sessionId":"sess-05","cwd":"/tmp/ws/repo-b-api","gitBranch":"api-v2","message":{"model":"claude-haiku-4-5-20251001","usage":{"input_tokens":1000,"output_tokens":500}}}"#
+            ],
+            modDate: now.addingTimeInterval(-3600)
+        )
+
+        // sess-06 (6th oldest within 7d: 500 tokens, now - 5d -> counted in 7d volume, dropped from top-5 recentSessions)
+        let sess06URL = repoBDir.appendingPathComponent("sess-06.jsonl")
+        try writeTranscript(
+            to: sess06URL,
+            lines: [
+                #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-5 * 86_400)))","sessionId":"sess-06","cwd":"/tmp/ws/repo-b-old","gitBranch":"legacy","message":{"model":"claude-haiku-4-5-20251001","usage":{"input_tokens":300,"output_tokens":200}}}"#
+            ],
+            modDate: now.addingTimeInterval(-5 * 86_400)
+        )
+
+        // Invalid sessionId with shell metacharacters MUST be skipped from recentSessions (no usage in this metadata-only line)
+        let invalidSessionURL = repoBDir.appendingPathComponent("sess-bad.jsonl")
+        try writeTranscript(
+            to: invalidSessionURL,
+            lines: [
+                #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-60)))","sessionId":"bad;id","cwd":"/tmp/ws/bad-repo","gitBranch":"evil","message":{"role":"user","content":"\#(secretPromptAlpha)"}}"#
+            ],
+            modDate: now.addingTimeInterval(-60)
+        )
+
+        // Transcript older than 7 days must be excluded from turns7d/tokens7d
+        let stale9dURL = repoADir.appendingPathComponent("sess-stale-9d.jsonl")
+        try writeTranscript(
+            to: stale9dURL,
+            lines: [
+                #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-9 * 86_400)))","sessionId":"sess-stale","cwd":"/tmp/ws/stale","gitBranch":"old","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":90000,"output_tokens":10000}}}"#
+            ],
+            modDate: now.addingTimeInterval(-9 * 86_400)
+        )
+
+        let service = LocalUsageService()
+        let summary = await service.summarizeUsage(configDir: configDir, planTier: "max_20x", now: now)
+
+        // 7d turns: sess-01 (2) + sess-02 (1) + sess-03 (1) + sess-04 (1) + sess-05 (1) + sess-06 (1) = 7
+        // 7d tokens: 15,000 + 2,000 + 3,000 + 4,000 + 1,500 + 500 = 26,000
+        XCTAssertEqual(summary.turns7d, 7)
+        XCTAssertEqual(summary.tokens7d, 26_000)
+        XCTAssertEqual(summary.totalSessions, 42)
+        XCTAssertEqual(summary.totalHistoricalMessages, 1_350)
+        XCTAssertEqual(summary.topModelName, "claude-opus-5-5")
+
+        // Top 5 recent sessions sorted newest-first; bad;id and 6th-oldest sess-06 excluded
+        XCTAssertEqual(
+            summary.recentSessions.map(\.sessionId),
+            ["sess-04", "sess-01", "sess-02", "sess-05", "sess-03"]
+        )
+        XCTAssertFalse(summary.recentSessions.contains { $0.sessionId == "bad;id" })
+        XCTAssertFalse(summary.recentSessions.contains { $0.sessionId == "sess-06" })
+
+        let newestSession = try XCTUnwrap(summary.recentSessions.first)
+        XCTAssertEqual(newestSession.projectName, "repo-b")
+        XCTAssertEqual(newestSession.workingDirectoryPath, "/tmp/ws/repo-b")
+        XCTAssertEqual(newestSession.gitBranch, "develop")
+        XCTAssertEqual(newestSession.modelName, "claude-opus-5-5")
+        XCTAssertEqual(newestSession.turnCount, 1)
+
+        let sess01 = try XCTUnwrap(summary.recentSessions.first { $0.sessionId == "sess-01" })
+        XCTAssertEqual(sess01.turnCount, 2)
+        XCTAssertEqual(sess01.projectName, "repo-a")
+
+        // Ensure prompt/content strings never leak into summary or serialized summary JSON
+        let serializedSummary = String(decoding: try JSONEncoder().encode(summary), as: UTF8.self)
+        let debugSummary = String(describing: summary) + "\n" + summary.tooltip(for: .activityAndWorkspace, now: now)
+        XCTAssertFalse(serializedSummary.contains(secretPromptAlpha))
+        XCTAssertFalse(serializedSummary.contains(secretPromptBeta))
+        XCTAssertFalse(debugSummary.contains(secretPromptAlpha))
+        XCTAssertFalse(debugSummary.contains(secretPromptBeta))
+
+        // Verify stats-cache.json fallback when projects/ has no transcript files
+        let statsOnlyDir = try makeTempDirectory(prefix: "local-usage-stats-fallback")
+        try Data(statsJSON.utf8).write(to: statsOnlyDir.appendingPathComponent("stats-cache.json"))
+        let fallbackSummary = await LocalUsageService().summarizeUsage(configDir: statsOnlyDir, planTier: nil, now: now)
+        XCTAssertEqual(fallbackSummary.turns7d, 19)
+        XCTAssertEqual(fallbackSummary.tokens7d, 500)
+        XCTAssertEqual(fallbackSummary.totalSessions, 42)
+        XCTAssertEqual(fallbackSummary.topModelName, "claude-haiku-4-5-20251001")
+        XCTAssertEqual(fallbackSummary.recentSessions, [])
+    }
+
+    func testTerminalLauncherWave5FlagsResumeSessionIDAutoCompactSessionNameSystemPromptAndAddDir() throws {
+        let root = try makeTempDirectory(prefix: "terminal-wave5")
+        let paths = ClaudeAccountPaths.resolve(customHomePath: root.path, environment: [:], homeDirectory: root)
+        let shimPath = paths.shimURL.path
+
+        let workDir = root.appendingPathComponent("Main Repo", isDirectory: true)
+        let addDirOne = root.appendingPathComponent("Shared Lib", isDirectory: true)
+        let addDirTwo = root.appendingPathComponent("Client's Docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: addDirOne, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: addDirTwo, withIntermediateDirectories: true)
+
+        let escapedWorkDir = workDir.path.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedAddDirOne = addDirOne.path.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedAddDirTwo = addDirTwo.path.replacingOccurrences(of: "'", with: "'\\''")
+
+        // Verify all AutoCompactMode CLI arguments
+        XCTAssertEqual(AutoCompactMode.defaultMode.cliArguments, [])
+        XCTAssertEqual(AutoCompactMode.auto.cliArguments, ["--autocompact", "auto"])
+        XCTAssertEqual(AutoCompactMode.tokens100k.cliArguments, ["--autocompact", "100k"])
+        XCTAssertEqual(AutoCompactMode.tokens200k.cliArguments, ["--autocompact", "200k"])
+        XCTAssertEqual(AutoCompactMode.tokens500k.cliArguments, ["--autocompact", "500k"])
+        XCTAssertEqual(AutoCompactMode.tokens1M.cliArguments, ["--autocompact", "1M"])
+
+        let fullWave5Config = ClaudeLaunchConfiguration(
+            workingDirectory: workDir,
+            permissionMode: .acceptEdits,
+            modelFlag: "opus",
+            effortLevel: .high,
+            sessionMode: .newSession,
+            forkSession: true,
+            remoteControlMode: .forceOff,
+            resumeSessionID: "sess_abc-123",
+            autoCompactMode: .tokens200k,
+            sessionName: "Repo's Sprint (main)",
+            appendSystemPrompt: "Always verify 'unit tests' first",
+            agentName: "architect_v2",
+            additionalDirectories: [addDirOne.path, addDirTwo.path],
+            openInDesktop: true
+        )
+
+        let commandLine = try TerminalLauncher.buildClaudeCommandLine(
+            paths: paths,
+            isShimInPath: true,
+            configuration: fullWave5Config
+        )
+        let expectedCommand = "cd '\(escapedWorkDir)' && '\(shimPath)' --permission-mode acceptEdits --model opus --effort high --autocompact 200k --resume sess_abc-123 --fork-session --name 'Repo'\\''s Sprint (main)' --agent architect_v2 --append-system-prompt 'Always verify '\\''unit tests'\\'' first' --add-dir '\(escapedAddDirOne)' --add-dir '\(escapedAddDirTwo)' --settings '{\"remoteControlAtStartup\":false}' --desktop"
+        XCTAssertEqual(commandLine, expectedCommand)
+
+        let ghosttyArgs = try TerminalLauncher.buildGhosttyArguments(
+            paths: paths,
+            configuration: fullWave5Config
+        )
+        XCTAssertEqual(
+            ghosttyArgs,
+            [
+                "--working-directory=\(workDir.path)",
+                "-e",
+                shimPath,
+                "--permission-mode", "acceptEdits",
+                "--model", "opus",
+                "--effort", "high",
+                "--autocompact", "200k",
+                "--resume", "sess_abc-123",
+                "--fork-session",
+                "--name", "Repo's Sprint (main)",
+                "--agent", "architect_v2",
+                "--append-system-prompt", "Always verify 'unit tests' first",
+                "--add-dir", addDirOne.path,
+                "--add-dir", addDirTwo.path,
+                "--settings", #"{"remoteControlAtStartup":false}"#,
+                "--desktop"
+            ]
+        )
+
+        // Validation errors: invalid resumeSessionID -> .invalidSessionIdentifier
+        for badSessionID in ["bad;id", "-leading-dash", "", "id with space", "$(whoami)"] {
+            let badConfig = ClaudeLaunchConfiguration(resumeSessionID: badSessionID)
+            XCTAssertThrowsError(
+                try TerminalLauncher.buildClaudeCommandLine(paths: paths, isShimInPath: true, configuration: badConfig)
+            ) { error in
+                XCTAssertEqual(error as? TerminalLaunchError, .invalidSessionIdentifier(badSessionID))
+            }
+            XCTAssertThrowsError(
+                try TerminalLauncher.buildGhosttyArguments(paths: paths, configuration: badConfig)
+            ) { error in
+                XCTAssertEqual(error as? TerminalLaunchError, .invalidSessionIdentifier(badSessionID))
+            }
+        }
+
+        // Validation errors: newline or control char in sessionName or appendSystemPrompt -> .invalidArgumentValue
+        for badValue in ["line1\nline2", "line1\rline2", "bell\u{07}char"] {
+            let badNameConfig = ClaudeLaunchConfiguration(sessionName: badValue)
+            XCTAssertThrowsError(
+                try TerminalLauncher.buildClaudeCommandLine(paths: paths, isShimInPath: true, configuration: badNameConfig)
+            ) { error in
+                XCTAssertEqual(error as? TerminalLaunchError, .invalidArgumentValue(badValue))
+            }
+
+            let badPromptConfig = ClaudeLaunchConfiguration(appendSystemPrompt: badValue)
+            XCTAssertThrowsError(
+                try TerminalLauncher.buildGhosttyArguments(paths: paths, configuration: badPromptConfig)
+            ) { error in
+                XCTAssertEqual(error as? TerminalLaunchError, .invalidArgumentValue(badValue))
+            }
+        }
+
+        // Validation errors: invalid agentName -> .invalidFlag
+        for badAgent in ["-dash", "agent;rm", "agent with space", "$(id)"] {
+            let badAgentConfig = ClaudeLaunchConfiguration(agentName: badAgent)
+            XCTAssertThrowsError(
+                try TerminalLauncher.buildClaudeCommandLine(paths: paths, isShimInPath: true, configuration: badAgentConfig)
+            ) { error in
+                XCTAssertEqual(error as? TerminalLaunchError, .invalidFlag(badAgent))
+            }
+        }
+
+        // Validation errors: missing directory or regular file in additionalDirectories -> .workingDirectoryNotFound
+        let missingAddDir = root.appendingPathComponent("missing-add-dir", isDirectory: true)
+        let regularFile = root.appendingPathComponent("not-a-dir.txt", isDirectory: false)
+        try Data("x".utf8).write(to: regularFile)
+
+        for invalidAddDir in [missingAddDir.path, regularFile.path] {
+            let badAddDirConfig = ClaudeLaunchConfiguration(additionalDirectories: [invalidAddDir])
+            XCTAssertThrowsError(
+                try TerminalLauncher.buildClaudeCommandLine(paths: paths, isShimInPath: true, configuration: badAddDirConfig)
+            ) { error in
+                XCTAssertEqual(error as? TerminalLaunchError, .workingDirectoryNotFound(invalidAddDir))
+            }
+            XCTAssertThrowsError(
+                try TerminalLauncher.buildGhosttyArguments(paths: paths, configuration: badAddDirConfig)
+            ) { error in
+                XCTAssertEqual(error as? TerminalLaunchError, .workingDirectoryNotFound(invalidAddDir))
+            }
+        }
+    }
+
+    func testAppSettingsWave5AccountCustomizationOrderingSmartWorkspacesAndPortableExportImport() async throws {
+        let root = try makeTempDirectory(prefix: "app-settings-wave5")
+        let launchAgentsDir = root.appendingPathComponent("LaunchAgents", isDirectory: true)
+        let fakeAppBundle = root.appendingPathComponent("ClaudeAccountBar.app", isDirectory: true)
+        try makeExecutableFile(at: fakeAppBundle.appendingPathComponent("Contents/MacOS/ClaudeAccountBar"))
+
+        let suiteName = "com.claudeaccountbar.tests.wave5.\(UUID().uuidString)"
+        let importSuiteName = "com.claudeaccountbar.tests.wave5.import.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+            UserDefaults(suiteName: importSuiteName)?.removePersistentDomain(forName: importSuiteName)
+        }
+
+        try await MainActor.run {
+            guard let defaults = UserDefaults(suiteName: suiteName),
+                  let importDefaults = UserDefaults(suiteName: importSuiteName) else {
+                XCTFail("Failed to create isolated UserDefaults suites")
+                return
+            }
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                importDefaults.removePersistentDomain(forName: importSuiteName)
+            }
+
+            let loginItemService = LoginItemService(
+                launchAgentsDirURL: launchAgentsDir,
+                preferredAppBundleURL: fakeAppBundle
+            )
+            let settings = AppSettings(defaults: defaults, loginItemService: loginItemService)
+
+            // 1. Verify Wave 5 defaults
+            XCTAssertEqual(settings.usageDisplayMode, .activityAndWorkspace)
+            XCTAssertEqual(settings.popoverCardDensity, .comfortable)
+            XCTAssertEqual(settings.popoverDefaultTab, .accounts)
+            XCTAssertTrue(settings.showMenuBarStatusDot)
+            XCTAssertEqual(settings.autoCompactMode, .defaultMode)
+            XCTAssertEqual(settings.sessionNamingMode, .none)
+            XCTAssertEqual(settings.customSessionName, "")
+            XCTAssertEqual(settings.appendSystemPrompt, "")
+            XCTAssertEqual(settings.customAgentName, "")
+            XCTAssertFalse(settings.openInClaudeDesktop)
+            XCTAssertEqual(settings.profileSortOrder, [])
+            XCTAssertEqual(settings.workspaceRules, [:])
+            XCTAssertEqual(LaunchPreset.builtInPresets.count, 4)
+
+            // 2. ProfileLaunchOverride new fields + isEmpty + displayName / shortBadgeLabel
+            let emptyOverride = ProfileLaunchOverride(
+                profileName: "work",
+                workingDirectoryPath: "   ",
+                customDisplayName: "   ",
+                customIconSymbol: " ",
+                defaultPresetID: ""
+            )
+            XCTAssertTrue(emptyOverride.isEmpty)
+            XCTAssertFalse(ProfileLaunchOverride(profileName: "work", customDisplayName: "Work").isEmpty)
+            XCTAssertFalse(ProfileLaunchOverride(profileName: "work", accentPreset: .emerald).isEmpty)
+            XCTAssertFalse(ProfileLaunchOverride(profileName: "work", customIconSymbol: "briefcase.fill").isEmpty)
+            XCTAssertFalse(ProfileLaunchOverride(profileName: "work", permissionMode: .plan).isEmpty)
+            XCTAssertFalse(ProfileLaunchOverride(profileName: "work", defaultPresetID: "builtin.deep-architecture").isEmpty)
+
+            let workProfile = AccountProfile(
+                name: "work",
+                configDir: root.appendingPathComponent("profiles/work", isDirectory: true),
+                createdAt: nil,
+                isActive: true,
+                index: 1
+            )
+            XCTAssertEqual(settings.displayName(for: workProfile), "work")
+            XCTAssertEqual(settings.shortBadgeLabel(for: workProfile), "work")
+
+            let customOverride = ProfileLaunchOverride(
+                profileName: "work",
+                workingDirectoryPath: root.appendingPathComponent("repo-work", isDirectory: true).path + "/.",
+                remoteControlMode: .forceOff,
+                modelChoice: .opus,
+                effortLevel: .high,
+                customDisplayName: "  Client Work  ",
+                accentPreset: .amber,
+                customIconSymbol: "  briefcase.fill  ",
+                permissionMode: .acceptEdits,
+                defaultPresetID: " builtin.fast-autonomous "
+            )
+            settings.setOverride(customOverride, for: "work")
+
+            let savedWorkOverride = try XCTUnwrap(settings.override(for: "work"))
+            XCTAssertEqual(savedWorkOverride.customDisplayName, "Client Work")
+            XCTAssertEqual(savedWorkOverride.accentPreset, .amber)
+            XCTAssertEqual(savedWorkOverride.customIconSymbol, "briefcase.fill")
+            XCTAssertEqual(savedWorkOverride.permissionMode, .acceptEdits)
+            XCTAssertEqual(savedWorkOverride.defaultPresetID, "builtin.fast-autonomous")
+            XCTAssertEqual(settings.displayName(for: workProfile), "Client Work")
+            XCTAssertEqual(settings.shortBadgeLabel(for: workProfile), "Client Work")
+
+            // 3. Profile reordering via moveProfileInOrder
+            settings.profileSortOrder = ["stale-profile", "work"]
+            let allNames = ["alpha", "personal", "work"]
+            settings.moveProfileInOrder(named: "work", direction: -1, allProfileNames: allNames)
+            XCTAssertEqual(settings.profileSortOrder, ["work", "alpha", "personal", "stale-profile"]) // already at index 0 -> unchanged
+            settings.moveProfileInOrder(named: "personal", direction: -1, allProfileNames: allNames)
+            XCTAssertEqual(settings.profileSortOrder, ["work", "personal", "alpha", "stale-profile"])
+            settings.moveProfileInOrder(named: "personal", direction: 1, allProfileNames: allNames)
+            XCTAssertEqual(settings.profileSortOrder, ["work", "alpha", "personal", "stale-profile"])
+
+            // 4. WorkspaceRule persistence & normalization
+            let repoMain = root.appendingPathComponent("repo-main", isDirectory: true)
+            let extraLib = root.appendingPathComponent("shared-lib", isDirectory: true)
+            let rule = WorkspaceRule(
+                folderPath: repoMain.path,
+                customLabel: "  Core Product  ",
+                preferredProfileName: "work",
+                preferredPresetID: "builtin.deep-architecture",
+                autoContinue: true,
+                additionalDirectories: [extraLib.path, extraLib.path + "/.", "   "]
+            )
+            XCTAssertFalse(rule.isEmptyCustomization)
+            XCTAssertEqual(
+                WorkspaceRule(folderPath: repoMain.path, customLabel: "Core").displayName,
+                "Core"
+            )
+            XCTAssertEqual(
+                WorkspaceRule(folderPath: repoMain.path).displayName,
+                "repo-main"
+            )
+
+            settings.setWorkspaceRule(rule, for: repoMain.path + "/.")
+            let storedRule = try XCTUnwrap(settings.workspaceRule(for: repoMain.path))
+            XCTAssertEqual(storedRule.folderPath, repoMain.standardizedFileURL.path)
+            XCTAssertEqual(storedRule.customLabel, "Core Product")
+            XCTAssertEqual(storedRule.preferredProfileName, "work")
+            XCTAssertEqual(storedRule.preferredPresetID, "builtin.deep-architecture")
+            XCTAssertTrue(storedRule.autoContinue)
+            XCTAssertEqual(storedRule.additionalDirectories, [extraLib.standardizedFileURL.path])
+
+            // Empty rule removes entry
+            settings.setWorkspaceRule(WorkspaceRule(folderPath: repoMain.path), for: repoMain.path)
+            XCTAssertNil(settings.workspaceRule(for: repoMain.path))
+            settings.setWorkspaceRule(rule, for: repoMain.path)
+
+            // 5. Modify Wave 5 UI + Launch settings, verify resetLaunchControlsToDefaults()
+            settings.usageDisplayMode = .dailyAndWeeklyVolume
+            settings.popoverCardDensity = .compact
+            settings.popoverDefaultTab = .recentSessions
+            settings.showMenuBarStatusDot = false
+            settings.badgeMode = .profileAndWorkspace
+            settings.autoCompactMode = .tokens500k
+            settings.sessionNamingMode = .custom
+            settings.customSessionName = "Temp Sprint"
+            settings.appendSystemPrompt = "Focus on performance"
+            settings.customAgentName = "perf_agent"
+            settings.openInClaudeDesktop = true
+            settings.togglePinnedWorkingDirectory(repoMain.path)
+            _ = settings.saveCurrentAsPreset(name: "Wave5 Preset")
+
+            // Reload before reset to confirm Wave 5 properties persist
+            let reloaded = AppSettings(defaults: defaults, loginItemService: loginItemService)
+            XCTAssertEqual(reloaded.usageDisplayMode, .dailyAndWeeklyVolume)
+            XCTAssertEqual(reloaded.popoverCardDensity, .compact)
+            XCTAssertEqual(reloaded.popoverDefaultTab, .recentSessions)
+            XCTAssertFalse(reloaded.showMenuBarStatusDot)
+            XCTAssertEqual(reloaded.badgeMode, .profileAndWorkspace)
+            XCTAssertEqual(reloaded.autoCompactMode, .tokens500k)
+            XCTAssertEqual(reloaded.sessionNamingMode, .custom)
+            XCTAssertEqual(reloaded.customSessionName, "Temp Sprint")
+            XCTAssertEqual(reloaded.appendSystemPrompt, "Focus on performance")
+            XCTAssertEqual(reloaded.customAgentName, "perf_agent")
+            XCTAssertTrue(reloaded.openInClaudeDesktop)
+            XCTAssertEqual(reloaded.profileSortOrder, ["work", "alpha", "personal", "stale-profile"])
+            XCTAssertEqual(reloaded.workspaceRule(for: repoMain.path), storedRule)
+            XCTAssertEqual(reloaded.override(for: "work"), savedWorkOverride)
+            XCTAssertEqual(reloaded.customPresets.first?.autoCompactMode, .tokens500k)
+            XCTAssertEqual(reloaded.customPresets.first?.openInDesktop, true)
+
+            // Reset launch controls back to defaults; non-launch settings stay preserved
+            reloaded.resetLaunchControlsToDefaults()
+            XCTAssertEqual(reloaded.autoCompactMode, .defaultMode)
+            XCTAssertEqual(reloaded.sessionNamingMode, .none)
+            XCTAssertEqual(reloaded.customSessionName, "")
+            XCTAssertEqual(reloaded.appendSystemPrompt, "")
+            XCTAssertEqual(reloaded.customAgentName, "")
+            XCTAssertFalse(reloaded.openInClaudeDesktop)
+            XCTAssertEqual(reloaded.usageDisplayMode, .dailyAndWeeklyVolume)
+            XCTAssertEqual(reloaded.popoverCardDensity, .compact)
+            XCTAssertFalse(reloaded.showMenuBarStatusDot)
+            XCTAssertEqual(reloaded.profileSortOrder, ["work", "alpha", "personal", "stale-profile"])
+            XCTAssertEqual(reloaded.workspaceRule(for: repoMain.path), storedRule)
+
+            // 6. Portable export/import round-trip excluding cached emails/identities
+            reloaded.autoCompactMode = .tokens100k
+            reloaded.sessionNamingMode = .repoAndBranch
+            reloaded.appendSystemPrompt = "Use strict types"
+            reloaded.customAgentName = "architect"
+            reloaded.saveCachedIdentities([
+                "work": CachedProfileIdentity(
+                    loggedIn: true,
+                    email: "private-work@secret-corp.com",
+                    planTier: "max_20x",
+                    orgName: "SecretCorpOrg",
+                    authMethod: "claude.ai",
+                    checkedAt: Date(timeIntervalSince1970: 1_763_200_000)
+                )
+            ])
+
+            let exportedData = try reloaded.exportPortableConfigurationData()
+            let exportedText = String(decoding: exportedData, as: UTF8.self)
+            XCTAssertFalse(exportedText.contains("private-work@secret-corp.com"))
+            XCTAssertFalse(exportedText.contains("SecretCorpOrg"))
+            XCTAssertFalse(exportedText.contains("cachedProfileIdentities"))
+
+            let importedSettings = AppSettings(defaults: importDefaults, loginItemService: loginItemService)
+            try importedSettings.importPortableConfigurationData(exportedData)
+
+            XCTAssertEqual(importedSettings.usageDisplayMode, .dailyAndWeeklyVolume)
+            XCTAssertEqual(importedSettings.popoverCardDensity, .compact)
+            XCTAssertEqual(importedSettings.popoverDefaultTab, .recentSessions)
+            XCTAssertFalse(importedSettings.showMenuBarStatusDot)
+            XCTAssertEqual(importedSettings.badgeMode, .profileAndWorkspace)
+            XCTAssertEqual(importedSettings.autoCompactMode, .tokens100k)
+            XCTAssertEqual(importedSettings.sessionNamingMode, .repoAndBranch)
+            XCTAssertEqual(importedSettings.appendSystemPrompt, "Use strict types")
+            XCTAssertEqual(importedSettings.customAgentName, "architect")
+            XCTAssertEqual(importedSettings.profileSortOrder, ["work", "alpha", "personal", "stale-profile"])
+            XCTAssertEqual(importedSettings.override(for: "work"), savedWorkOverride)
+            XCTAssertEqual(importedSettings.workspaceRule(for: repoMain.path), storedRule)
+            XCTAssertEqual(importedSettings.pinnedWorkingDirectoryPaths, [repoMain.standardizedFileURL.path])
+            XCTAssertEqual(importedSettings.customPresets.count, 1)
+            XCTAssertEqual(importedSettings.customPresets.first?.name, "Wave5 Preset")
+            XCTAssertEqual(importedSettings.customPresets.first?.autoCompactMode, .tokens500k)
+            XCTAssertEqual(importedSettings.customPresets.first?.openInDesktop, true)
+            XCTAssertTrue(importedSettings.loadCachedIdentities().isEmpty)
+
+            // Unsupported portable format version fails cleanly
+            let badVersionJSON = #"{"formatVersion":99}"#
+            XCTAssertThrowsError(
+                try importedSettings.importPortableConfigurationData(Data(badVersionJSON.utf8))
+            ) { error in
+                XCTAssertEqual(error as? PortableConfigurationError, .unsupportedFormatVersion(99))
+            }
+
+            // Backward-compatible LaunchPreset JSON decode without Wave 5 fields
+            let wave4PresetJSON = """
+            {
+              "id": "custom.legacy",
+              "name": "Legacy Wave4",
+              "permissionMode": "plan",
+              "modelChoice": "opus",
+              "effortLevel": "max",
+              "sessionMode": "continue",
+              "remoteControlMode": "forceOff",
+              "safeMode": true
+            }
+            """
+            let decodedPreset = try JSONDecoder().decode(LaunchPreset.self, from: Data(wave4PresetJSON.utf8))
+            XCTAssertEqual(decodedPreset.autoCompactMode, .defaultMode)
+            XCTAssertFalse(decodedPreset.openInDesktop)
+        }
+    }
+
+    @MainActor
+    func testAppViewModelSmartWorkspaceResolutionAndOrderedProfiles() async throws {
+        let root = try makeTempDirectory(prefix: "app-vm-wave5")
+        let launchAgentsDir = root.appendingPathComponent("LaunchAgents", isDirectory: true)
+        let fakeAppBundle = root.appendingPathComponent("ClaudeAccountBar.app", isDirectory: true)
+        let globalClaudeDir = root.appendingPathComponent("global-claude", isDirectory: true)
+        try makeExecutableFile(at: fakeAppBundle.appendingPathComponent("Contents/MacOS/ClaudeAccountBar"))
+        try FileManager.default.createDirectory(at: globalClaudeDir, withIntermediateDirectories: true)
+
+        let suiteName = "com.claudeaccountbar.tests.vm-wave5.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let paths = ClaudeAccountPaths.resolve(customHomePath: root.path, environment: [:], homeDirectory: root)
+        try makeExecutableFile(at: paths.defaultManagerURL)
+        try makeExecutableFile(at: paths.shimURL)
+        let fakeRealClaude = root.appendingPathComponent("external/real-claude", isDirectory: false)
+        try makeExecutableFile(at: fakeRealClaude)
+
+        let alphaDir = paths.profilesDirURL.appendingPathComponent("alpha", isDirectory: true)
+        let betaDir = paths.profilesDirURL.appendingPathComponent("beta", isDirectory: true)
+        let gammaDir = paths.profilesDirURL.appendingPathComponent("gamma", isDirectory: true)
+        for dir in [alphaDir, betaDir, gammaDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        let stateJSON = """
+        {
+          "version": 1,
+          "active": "beta",
+          "real_claude": "\(fakeRealClaude.path)",
+          "profiles": {
+            "alpha": {
+              "config_dir": "\(alphaDir.path)",
+              "created_at": 1700000000,
+              "authentication": "oauth"
+            },
+            "beta": {
+              "config_dir": "\(betaDir.path)",
+              "created_at": 1700000100,
+              "authentication": "oauth"
+            },
+            "gamma": {
+              "config_dir": "\(gammaDir.path)",
+              "created_at": 1700000200,
+              "authentication": "oauth"
+            }
+          }
+        }
+        """
+        try FileManager.default.createDirectory(at: paths.configDir, withIntermediateDirectories: true)
+        try Data(stateJSON.utf8).write(to: paths.stateFileURL)
+
+        let workspaceGitRepo = root.appendingPathComponent("smart-repo", isDirectory: true)
+        let workspaceUsageRepo = root.appendingPathComponent("usage-repo", isDirectory: true)
+        let companionDir = root.appendingPathComponent("companion-docs", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: workspaceGitRepo.appendingPathComponent(".git", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(at: workspaceUsageRepo, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: companionDir, withIntermediateDirectories: true)
+        try Data("ref: refs/heads/feat/wave5-smart-rules\n".utf8)
+            .write(to: workspaceGitRepo.appendingPathComponent(".git/HEAD"))
+
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let betaTranscriptDir = betaDir.appendingPathComponent("projects/usage-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: betaTranscriptDir, withIntermediateDirectories: true)
+        let betaTranscriptURL = betaTranscriptDir.appendingPathComponent("sess-beta-1.jsonl")
+        let transcriptLine = #"{"timestamp":"\#(iso.string(from: now.addingTimeInterval(-120)))","sessionId":"sess-beta-1","cwd":"\#(workspaceUsageRepo.path)","gitBranch":"usage-branch","message":{"model":"claude-opus-5-5","usage":{"input_tokens":500,"output_tokens":200}}}"# + "\n"
+        try Data(transcriptLine.utf8).write(to: betaTranscriptURL)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: betaTranscriptURL.path)
+
+        let mock = MockSubprocessRunner { command in
+            if command.arguments == ["list"] {
+                return SubprocessResult(exitCode: 0, stdout: "  alpha\n* beta\n  gamma\n", stderr: "", timedOut: false)
+            }
+            if command.arguments == ["current"] {
+                return SubprocessResult(exitCode: 0, stdout: "beta\n", stderr: "", timedOut: false)
+            }
+            if command.arguments == ["auth", "status", "--json"] {
+                return SubprocessResult(
+                    exitCode: 0,
+                    stdout: #"{"loggedIn":true,"email":"beta.dev@acme.com","subscriptionType":"max_20x"}"#,
+                    stderr: "",
+                    timedOut: false
+                )
+            }
+            return SubprocessResult(exitCode: 0, stdout: "", stderr: "", timedOut: false)
+        }
+
+        let loginItemService = LoginItemService(
+            launchAgentsDirURL: launchAgentsDir,
+            preferredAppBundleURL: fakeAppBundle
+        )
+        let settings = AppSettings(defaults: defaults, loginItemService: loginItemService)
+        settings.customAccountHomePath = root.path
+        settings.includeDefaultClaudeProfile = false
+        settings.profileSortOrder = ["gamma", "deleted-legacy", "alpha"]
+
+        let viewModel = AppViewModel(
+            settings: settings,
+            service: ClaudeAccountService(runner: mock),
+            configSyncService: ConfigSyncService(globalClaudeDir: globalClaudeDir),
+            terminalLauncher: TerminalLauncher(runner: mock),
+            pathSetupService: PathSetupService(homeDirectory: root)
+        )
+
+        await viewModel.refresh()
+
+        // 1. orderedProfiles honors profileSortOrder and appends unknown profiles deterministically
+        XCTAssertEqual(viewModel.snapshot.profiles.map(\.name), ["alpha", "beta", "gamma"])
+        XCTAssertEqual(viewModel.orderedProfiles.map(\.name), ["gamma", "alpha", "beta"])
+
+        let alphaProfile = try XCTUnwrap(viewModel.orderedProfiles.first { $0.name == "alpha" })
+        let betaProfile = try XCTUnwrap(viewModel.orderedProfiles.first { $0.name == "beta" })
+        viewModel.moveProfile(alphaProfile, direction: -1)
+        XCTAssertEqual(viewModel.orderedProfiles.map(\.name), ["alpha", "gamma", "beta"])
+        XCTAssertEqual(settings.profileSortOrder, ["alpha", "gamma", "beta", "deleted-legacy"])
+
+        XCTAssertEqual(viewModel.activeEmailPrefix(for: betaProfile), "beta.dev")
+        XCTAssertEqual(viewModel.allRecentSessions.map(\.session.sessionId), ["sess-beta-1"])
+
+        // 2. Configure per-profile override, WorkspaceRule, and Wave 5 Launch Studio settings
+        settings.permissionMode = .bypassPermissions
+        settings.autoCompactMode = .tokens200k
+        settings.sessionNamingMode = .repoAndBranch
+        settings.appendSystemPrompt = "Review security boundaries"
+        settings.customAgentName = "swift_reviewer"
+        settings.openInClaudeDesktop = false
+
+        settings.setOverride(
+            ProfileLaunchOverride(
+                profileName: "beta",
+                customDisplayName: "Beta Work",
+                permissionMode: .plan
+            ),
+            for: "beta"
+        )
+        XCTAssertEqual(viewModel.displayTitle(for: betaProfile), "Beta Work")
+
+        settings.setWorkspaceRule(
+            WorkspaceRule(
+                folderPath: workspaceGitRepo.path,
+                customLabel: "Smart Repo",
+                preferredProfileName: "beta",
+                autoContinue: true,
+                additionalDirectories: [companionDir.path]
+            ),
+            for: workspaceGitRepo.path
+        )
+
+        let gitRepoConfig = try viewModel.resolvedLaunchConfiguration(
+            for: betaProfile,
+            workingDirectoryOverride: workspaceGitRepo
+        )
+        XCTAssertEqual(gitRepoConfig.workingDirectory?.standardizedFileURL, workspaceGitRepo.standardizedFileURL)
+        XCTAssertEqual(gitRepoConfig.permissionMode, .plan)
+        XCTAssertFalse(gitRepoConfig.dangerouslySkipPermissions)
+        XCTAssertEqual(gitRepoConfig.additionalDirectories, [companionDir.standardizedFileURL.path])
+        XCTAssertEqual(gitRepoConfig.sessionMode, .continueLast)
+        XCTAssertTrue(gitRepoConfig.continueLastSession)
+        XCTAssertEqual(gitRepoConfig.autoCompactMode, .tokens200k)
+        XCTAssertEqual(gitRepoConfig.sessionName, "smart-repo (feat/wave5-smart-rules)")
+        XCTAssertEqual(gitRepoConfig.appendSystemPrompt, "Review security boundaries")
+        XCTAssertEqual(gitRepoConfig.agentName, "swift_reviewer")
+        XCTAssertNil(gitRepoConfig.resumeSessionID)
+        XCTAssertFalse(gitRepoConfig.openInDesktop)
+
+        // 3. Fallback git branch lookup from LocalUsageService recentSessions when .git/HEAD is absent
+        let usageRepoConfig = try viewModel.resolvedLaunchConfiguration(
+            for: betaProfile,
+            workingDirectoryOverride: workspaceUsageRepo
+        )
+        XCTAssertEqual(usageRepoConfig.sessionName, "usage-repo (usage-branch)")
+        XCTAssertEqual(usageRepoConfig.additionalDirectories, [])
+        XCTAssertEqual(usageRepoConfig.sessionMode, .newSession)
+
+        // 4. Custom session naming mode + resumeSessionIDOverride + openInDesktopOverride
+        settings.sessionNamingMode = .custom
+        settings.customSessionName = "Wave5 Custom Run"
+        let resumeConfig = try viewModel.resolvedLaunchConfiguration(
+            for: betaProfile,
+            workingDirectoryOverride: workspaceGitRepo,
+            resumeSessionIDOverride: "sess-beta-1",
+            openInDesktopOverride: true
+        )
+        XCTAssertEqual(resumeConfig.sessionName, "Wave5 Custom Run")
+        XCTAssertEqual(resumeConfig.resumeSessionID, "sess-beta-1")
+        XCTAssertEqual(resumeConfig.sessionMode, .resumePicker)
+        XCTAssertTrue(resumeConfig.openInDesktop)
+        XCTAssertEqual(resumeConfig.additionalDirectories, [companionDir.standardizedFileURL.path])
+
+        // 5. Profile defaultPresetID merges model & effort while profile permissionMode override takes precedence
+        settings.setOverride(
+            ProfileLaunchOverride(
+                profileName: "alpha",
+                permissionMode: .acceptEdits,
+                defaultPresetID: "builtin.deep-architecture"
+            ),
+            for: "alpha"
+        )
+        let alphaPresetConfig = try viewModel.resolvedLaunchConfiguration(for: alphaProfile)
+        XCTAssertEqual(alphaPresetConfig.permissionMode, .acceptEdits)
+        XCTAssertEqual(alphaPresetConfig.modelFlag, "opus")
+        XCTAssertEqual(alphaPresetConfig.effortLevel, .max)
+        XCTAssertEqual(alphaPresetConfig.remoteControlMode, .forceOff)
+
+        XCTAssertNil(viewModel.launchConfigurationError)
+        XCTAssertTrue(viewModel.launchCommandPreview.contains("--autocompact 200k"))
+        XCTAssertTrue(viewModel.launchCommandPreview.contains("--agent swift_reviewer"))
+    }
+
+    // MARK: - Hotfix v1.4.1 Menu Action Lifecycle
+
+    @MainActor
+    func testClassicAndRightClickMenuActionsSurviveMenuDidCloseAndOpenSettings() async throws {
+        _ = NSApplication.shared
+
+        let root = try makeTempDirectory(prefix: "statusbar-menu-actions")
+        let launchAgentsDir = root.appendingPathComponent("LaunchAgents", isDirectory: true)
+        let fakeAppBundle = root.appendingPathComponent("ClaudeAccountBar.app", isDirectory: true)
+        try makeExecutableFile(at: fakeAppBundle.appendingPathComponent("Contents/MacOS/ClaudeAccountBar"))
+
+        let suiteName = "com.claudeaccountbar.tests.statusbar-v141.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let loginItemService = LoginItemService(
+            launchAgentsDirURL: launchAgentsDir,
+            preferredAppBundleURL: fakeAppBundle
+        )
+        let settings = AppSettings(defaults: defaults, loginItemService: loginItemService)
+        settings.customAccountHomePath = root.path
+        settings.includeDefaultClaudeProfile = false
+        settings.menuBarStyleMode = .menu
+
+        let viewModel = AppViewModel(settings: settings)
+        let controller = StatusBarController(viewModel: viewModel, settings: settings)
+        defer { controller.invalidate() }
+
+        var didOpenSettings = false
+        var openedSection: SettingsSidebarSection?
+        viewModel.onRequestOpenSettingsSection = { section in
+            didOpenSettings = true
+            openedSection = section
+        }
+        viewModel.onRequestOpenSettings = {
+            didOpenSettings = true
+            openedSection = nil
+        }
+
+        let classicMenu = controller.buildClassicMenuForTesting()
+        let classicPrefsItem = try XCTUnwrap(
+            classicMenu.items.first(where: { $0.title == "Preferences…" })
+        )
+        let switchToPopoverItem = try XCTUnwrap(
+            classicMenu.items.first(where: { $0.title == "Switch to Popover Window" })
+        )
+        let launchPresetsItem = try XCTUnwrap(
+            classicMenu.items.first(where: { $0.title == "Launch Presets" })
+        )
+        let launchPresetsSubmenu = try XCTUnwrap(launchPresetsItem.submenu)
+        let openLaunchStudioItem = try XCTUnwrap(
+            launchPresetsSubmenu.items.first(where: { $0.title == "Open Launch Studio…" })
+        )
+
+        // AppKit invokes menuDidClose(_:) before dispatching the clicked item's target-action.
+        controller.menuDidClose(classicMenu)
+
+        XCTAssertNotNil(classicPrefsItem.target)
+        XCTAssertNotNil(classicPrefsItem.action)
+        XCTAssertNotNil(classicPrefsItem.representedObject)
+
+        let classicPrefsAction = try XCTUnwrap(classicPrefsItem.action)
+        XCTAssertTrue(NSApp.sendAction(classicPrefsAction, to: classicPrefsItem.target, from: classicPrefsItem))
+        XCTAssertTrue(didOpenSettings)
+        XCTAssertNil(openedSection)
+
+        didOpenSettings = false
+        openedSection = nil
+        controller.menuDidClose(classicMenu)
+
+        XCTAssertNotNil(openLaunchStudioItem.target)
+        XCTAssertNotNil(openLaunchStudioItem.action)
+        XCTAssertNotNil(openLaunchStudioItem.representedObject)
+        let launchStudioAction = try XCTUnwrap(openLaunchStudioItem.action)
+        XCTAssertTrue(
+            NSApp.sendAction(launchStudioAction, to: openLaunchStudioItem.target, from: openLaunchStudioItem)
+        )
+        XCTAssertTrue(didOpenSettings)
+        XCTAssertEqual(openedSection, .launchStudio)
+        XCTAssertEqual(viewModel.selectedSettingsSection, .launchStudio)
+
+        let switchToPopoverAction = try XCTUnwrap(switchToPopoverItem.action)
+        XCTAssertTrue(
+            NSApp.sendAction(switchToPopoverAction, to: switchToPopoverItem.target, from: switchToPopoverItem)
+        )
+        XCTAssertEqual(settings.menuBarStyleMode, .window)
+
+        let rightClickMenu = controller.buildRightClickMenuForTesting()
+        let rightClickPrefsItem = try XCTUnwrap(
+            rightClickMenu.items.first(where: { $0.title == "Preferences…" })
+        )
+        let switchToClassicItem = try XCTUnwrap(
+            rightClickMenu.items.first(where: { $0.title == "Switch to Classic Menu" })
+        )
+
+        didOpenSettings = false
+        openedSection = nil
+        controller.menuDidClose(rightClickMenu)
+
+        XCTAssertNotNil(rightClickPrefsItem.target)
+        XCTAssertNotNil(rightClickPrefsItem.action)
+        XCTAssertNotNil(rightClickPrefsItem.representedObject)
+        let rightClickPrefsAction = try XCTUnwrap(rightClickPrefsItem.action)
+        XCTAssertTrue(
+            NSApp.sendAction(rightClickPrefsAction, to: rightClickPrefsItem.target, from: rightClickPrefsItem)
+        )
+        XCTAssertTrue(didOpenSettings)
+        XCTAssertNil(openedSection)
+
+        let switchToClassicAction = try XCTUnwrap(switchToClassicItem.action)
+        XCTAssertTrue(
+            NSApp.sendAction(switchToClassicAction, to: switchToClassicItem.target, from: switchToClassicItem)
+        )
+        XCTAssertEqual(settings.menuBarStyleMode, .menu)
     }
 }
 

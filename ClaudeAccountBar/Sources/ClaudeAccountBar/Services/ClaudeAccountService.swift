@@ -259,13 +259,21 @@ public final class ClaudeAccountService: Sendable {
         let profiles: [AccountProfile] = sortedNames.enumerated().compactMap { offset, name in
             guard let rawProfile = rawProfiles[name] else { return nil }
             let createdAt = rawProfile.createdAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+            let lastUsedAt = rawProfile.lastUsedAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
             return AccountProfile(
                 name: name,
                 configDir: URL(fileURLWithPath: rawProfile.configDir, isDirectory: true),
                 createdAt: createdAt,
                 isActive: rawState.active == name,
                 index: offset + 1,
-                authKind: rawProfile.authKind
+                authKind: rawProfile.authKind,
+                storageKind: .managed,
+                label: nilIfBlank(rawProfile.label),
+                priority: rawProfile.priority ?? 0,
+                enabled: rawProfile.enabled ?? true,
+                schedule: rawProfile.schedule,
+                cooldown: rawProfile.cooldown,
+                lastUsedAt: lastUsedAt
             )
         }
 
@@ -278,13 +286,26 @@ public final class ClaudeAccountService: Sendable {
             version: version,
             active: rawState.active,
             realClaude: realClaudeURL,
-            profiles: profiles
+            profiles: profiles,
+            timezone: nilIfBlank(rawState.timezone),
+            handoffs: rawState.handoffs ?? [:]
         )
     }
 
     public static func parseListOutput(_ output: String) -> (profiles: [String], active: String?) {
         var profiles: [String] = []
         var active: String?
+
+        func extractValidProfileName(from remainder: Substring) -> String? {
+            let trimmedRemainder = remainder.trimmingCharacters(in: .whitespaces)
+            guard !trimmedRemainder.isEmpty else { return nil }
+            let firstToken = String(trimmedRemainder.prefix(while: { !$0.isWhitespace }))
+            guard !firstToken.isEmpty,
+                  (try? ProfileNameValidator.validate(firstToken)) != nil else {
+                return nil
+            }
+            return firstToken
+        }
 
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let line = String(rawLine).replacingOccurrences(of: "\r", with: "")
@@ -294,19 +315,16 @@ public final class ClaudeAccountService: Sendable {
             }
 
             if line.hasPrefix("* ") {
-                let name = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-                if !name.isEmpty, !name.contains(where: \.isWhitespace) {
+                if let name = extractValidProfileName(from: line.dropFirst(2)) {
                     profiles.append(name)
                     active = name
                 }
             } else if line.hasPrefix("  ") {
-                let name = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-                if !name.isEmpty, !name.contains(where: \.isWhitespace) {
+                if let name = extractValidProfileName(from: line.dropFirst(2)) {
                     profiles.append(name)
                 }
             } else if trimmed.hasPrefix("*") {
-                let name = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
-                if !name.isEmpty, !name.contains(where: \.isWhitespace) {
+                if let name = extractValidProfileName(from: trimmed.dropFirst()) {
                     profiles.append(name)
                     active = name
                 }
@@ -478,6 +496,96 @@ public final class ClaudeAccountService: Sendable {
         throw ClaudeAccountError.commandFailed(Self.failureMessage(from: result))
     }
 
+    public static func parseStatusJSON(_ stdout: String) -> CLIStatusReport? {
+        let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+            return nil
+        }
+
+        let decoder = JSONDecoder()
+        guard let envelope = try? decoder.decode(RawCLIEnvelope<RawCLIStatusData>.self, from: data),
+              envelope.ok,
+              let payload = envelope.data else {
+            return nil
+        }
+
+        let profiles = (payload.profiles ?? []).compactMap { raw -> CLIStatusProfile? in
+            let trimmedName = raw.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else { return nil }
+            let cooldownUntil = raw.effectiveCooldown?.resolvedUntil ?? raw.cooldown?.resolvedUntil ?? raw.cooldownUntil?.date
+            let cooldownReason = nilIfBlank(raw.effectiveCooldown?.reason)
+                ?? nilIfBlank(raw.cooldown?.reason)
+                ?? nilIfBlank(raw.cooldownReason)
+                ?? nilIfBlank(raw.effectiveCooldown?.kind)
+                ?? nilIfBlank(raw.cooldown?.kind)
+            let cooldownSource = nilIfBlank(raw.effectiveCooldown?.source) ?? nilIfBlank(raw.cooldown?.source)
+            let configDir = nilIfBlank(raw.configDir).map { URL(fileURLWithPath: $0, isDirectory: true) }
+            return CLIStatusProfile(
+                name: trimmedName,
+                isActive: raw.active ?? raw.isActive ?? (payload.active == trimmedName),
+                enabled: raw.enabled ?? true,
+                readiness: nilIfBlank(raw.readiness) ?? nilIfBlank(raw.status),
+                label: nilIfBlank(raw.label),
+                priority: raw.priority ?? 0,
+                configDir: configDir,
+                cooldownUntil: cooldownUntil,
+                cooldownReason: cooldownReason,
+                cooldownSource: cooldownSource
+            )
+        }
+
+        return CLIStatusReport(
+            active: nilIfBlank(payload.active),
+            recommended: nilIfBlank(payload.recommended),
+            nextAvailableAt: payload.nextAvailableAt?.date,
+            profiles: profiles
+        )
+    }
+
+    public static func parseFailoverJSON(_ stdout: String) -> CLIFailoverResult? {
+        let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+            return nil
+        }
+        let decoder = JSONDecoder()
+        guard let envelope = try? decoder.decode(RawCLIEnvelope<RawCLIFailoverData>.self, from: data),
+              envelope.ok,
+              let payload = envelope.data else {
+            return nil
+        }
+        return CLIFailoverResult(
+            from: nilIfBlank(payload.from),
+            to: nilIfBlank(payload.to),
+            cooldownUntil: payload.cooldownUntil?.date ?? payload.cooldownUntilEpoch?.date,
+            nextAvailableAt: payload.nextAvailableAt?.date
+        )
+    }
+
+    public func fetchStatusJSON(
+        paths: ClaudeAccountPaths,
+        managerURL: URL,
+        preserveAuthEnvironment: Bool = false
+    ) async -> CLIStatusReport? {
+        guard !paths.hasDualStateConflict else { return nil }
+
+        let arguments = managerURL.lastPathComponent == "claude"
+            ? ["account", "status", "--json"]
+            : ["status", "--json"]
+
+        let command = SubprocessCommand(
+            executableURL: managerURL,
+            arguments: arguments,
+            environmentOverrides: Self.homeEnvironmentOverrides(for: paths),
+            preserveAuthEnvironment: preserveAuthEnvironment,
+            timeout: .seconds(5)
+        )
+
+        guard let result = try? await runner.run(command), result.succeeded else {
+            return nil
+        }
+        return Self.parseStatusJSON(result.stdout)
+    }
+
     public func fetchProfileListCLI(
         paths: ClaudeAccountPaths,
         managerURL: URL,
@@ -586,19 +694,33 @@ public final class ClaudeAccountService: Sendable {
 
         var cliNames: [String] = []
         var cliCurrent: String?
+        var cliStatusByName: [String: CLIStatusProfile] = [:]
 
         if let managerURL = health.managerURL {
-            cliNames = (try? await fetchProfileListCLI(
+            if let statusReport = await fetchStatusJSON(
                 paths: paths,
                 managerURL: managerURL,
                 preserveAuthEnvironment: preserveAuthEnvironment
-            )) ?? []
-
-            cliCurrent = try? await fetchCurrentProfileCLI(
-                paths: paths,
-                managerURL: managerURL,
-                preserveAuthEnvironment: preserveAuthEnvironment
-            )
+            ) {
+                cliCurrent = statusReport.active
+                cliNames = statusReport.profiles.map(\.name)
+                cliStatusByName = Dictionary(
+                    uniqueKeysWithValues: statusReport.profiles.map { ($0.name, $0) }
+                )
+            } else {
+                async let fetchedNames = try? fetchProfileListCLI(
+                    paths: paths,
+                    managerURL: managerURL,
+                    preserveAuthEnvironment: preserveAuthEnvironment
+                )
+                async let fetchedCurrent = try? fetchCurrentProfileCLI(
+                    paths: paths,
+                    managerURL: managerURL,
+                    preserveAuthEnvironment: preserveAuthEnvironment
+                )
+                cliNames = await fetchedNames ?? []
+                cliCurrent = await fetchedCurrent
+            }
         }
 
         let stateProfilesByName = Dictionary(
@@ -623,6 +745,56 @@ public final class ClaudeAccountService: Sendable {
         }
         let mergedNames = mergedNameSet.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
 
+        func buildManagedProfile(name: String, isActive: Bool, index: Int) -> AccountProfile {
+            let existing = stateProfilesByName[name]
+            let cliStatus = cliStatusByName[name]
+            let inferredUntil: Date? = {
+                guard let cliUntil = cliStatus?.cooldownUntil else { return existing?.inferredCooldownUntil }
+                if let explicitUntil = existing?.cooldown?.untilDate, cliUntil <= explicitUntil {
+                    return existing?.inferredCooldownUntil
+                }
+                return cliUntil
+            }()
+            let inferredReason = cliStatus?.cooldownReason ?? existing?.inferredCooldownReason
+            if let existing {
+                return AccountProfile(
+                    name: existing.name,
+                    configDir: existing.configDir,
+                    createdAt: existing.createdAt,
+                    isActive: isActive,
+                    index: index,
+                    authKind: existing.authKind,
+                    storageKind: .managed,
+                    label: existing.label ?? cliStatus?.label,
+                    priority: existing.priority,
+                    enabled: cliStatus?.enabled ?? existing.enabled,
+                    schedule: existing.schedule,
+                    cooldown: existing.cooldown,
+                    lastUsedAt: existing.lastUsedAt,
+                    inferredCooldownUntil: inferredUntil,
+                    inferredCooldownReason: inferredReason
+                )
+            } else {
+                return AccountProfile(
+                    name: name,
+                    configDir: cliStatus?.configDir ?? paths.profilesDirURL.appendingPathComponent(name, isDirectory: true),
+                    createdAt: nil,
+                    isActive: isActive,
+                    index: index,
+                    authKind: .oauth,
+                    storageKind: .managed,
+                    label: cliStatus?.label,
+                    priority: cliStatus?.priority ?? 0,
+                    enabled: cliStatus?.enabled ?? true,
+                    schedule: nil,
+                    cooldown: nil,
+                    lastUsedAt: nil,
+                    inferredCooldownUntil: inferredUntil,
+                    inferredCooldownReason: inferredReason
+                )
+            }
+        }
+
         if shouldIncludeDefault {
             let effectiveDefaultActive = defaultModeActive || (resolvedManagedActive == nil)
             let defaultProfile = AccountProfile(
@@ -636,27 +808,7 @@ public final class ClaudeAccountService: Sendable {
             )
             let managedProfiles: [AccountProfile] = mergedNames.enumerated().map { offset, name in
                 let isManagedActive = !effectiveDefaultActive && (resolvedManagedActive == name)
-                if let existing = stateProfilesByName[name] {
-                    return AccountProfile(
-                        name: existing.name,
-                        configDir: existing.configDir,
-                        createdAt: existing.createdAt,
-                        isActive: isManagedActive,
-                        index: offset + 2,
-                        authKind: existing.authKind,
-                        storageKind: .managed
-                    )
-                } else {
-                    return AccountProfile(
-                        name: name,
-                        configDir: paths.profilesDirURL.appendingPathComponent(name, isDirectory: true),
-                        createdAt: nil,
-                        isActive: isManagedActive,
-                        index: offset + 2,
-                        authKind: .oauth,
-                        storageKind: .managed
-                    )
-                }
+                return buildManagedProfile(name: name, isActive: isManagedActive, index: offset + 2)
             }
             return AccountSnapshot(
                 profiles: [defaultProfile] + managedProfiles,
@@ -669,27 +821,7 @@ public final class ClaudeAccountService: Sendable {
         }
 
         let mergedProfiles: [AccountProfile] = mergedNames.enumerated().map { offset, name in
-            if let existing = stateProfilesByName[name] {
-                return AccountProfile(
-                    name: existing.name,
-                    configDir: existing.configDir,
-                    createdAt: existing.createdAt,
-                    isActive: resolvedManagedActive == existing.name,
-                    index: offset + 1,
-                    authKind: existing.authKind,
-                    storageKind: .managed
-                )
-            } else {
-                return AccountProfile(
-                    name: name,
-                    configDir: paths.profilesDirURL.appendingPathComponent(name, isDirectory: true),
-                    createdAt: nil,
-                    isActive: resolvedManagedActive == name,
-                    index: offset + 1,
-                    authKind: .oauth,
-                    storageKind: .managed
-                )
-            }
+            buildManagedProfile(name: name, isActive: resolvedManagedActive == name, index: offset + 1)
         }
 
         return AccountSnapshot(
@@ -739,6 +871,172 @@ public final class ClaudeAccountService: Sendable {
         guard result.succeeded else {
             throw ClaudeAccountError.commandFailed(Self.failureMessage(from: result))
         }
+    }
+
+    public func setCooldown(
+        profile: String,
+        duration: String,
+        kind: String = "manual",
+        reason: String? = nil,
+        paths: ClaudeAccountPaths,
+        customManagerPath: String = "",
+        preserveAuthEnvironment: Bool = false
+    ) async throws {
+        if paths.hasDualStateConflict {
+            throw ClaudeAccountError.ambiguousDualState(
+                primary: paths.stateFileURL.path,
+                legacy: paths.resolvedLegacyConflictStatePath
+            )
+        }
+        let validatedName = try ProfileNameValidator.validate(profile)
+        let trimmedDuration = duration.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDuration.isEmpty,
+              trimmedDuration.unicodeScalars.allSatisfy({
+                  (0x30...0x39).contains($0.value) || (0x61...0x7A).contains($0.value) || (0x41...0x5A).contains($0.value)
+              }) else {
+            throw ClaudeAccountError.commandFailed("Invalid cooldown duration `\(duration)`.")
+        }
+
+        guard let managerURL = resolveManagerExecutable(
+            paths: paths,
+            customManagerPath: customManagerPath
+        ) else {
+            throw ClaudeAccountError.managerNotFound
+        }
+
+        var arguments = managerURL.lastPathComponent == "claude"
+            ? ["account", "cooldown", "set", validatedName, "--for", trimmedDuration]
+            : ["cooldown", "set", validatedName, "--for", trimmedDuration]
+
+        let trimmedKind = kind.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKind.isEmpty {
+            arguments.append(contentsOf: ["--kind", trimmedKind])
+        }
+        if let cleanReason = Self.nilIfBlank(reason) {
+            arguments.append(contentsOf: ["--reason", cleanReason])
+        }
+        arguments.append("--json")
+
+        let command = SubprocessCommand(
+            executableURL: managerURL,
+            arguments: arguments,
+            environmentOverrides: Self.homeEnvironmentOverrides(for: paths),
+            preserveAuthEnvironment: preserveAuthEnvironment,
+            timeout: .seconds(10)
+        )
+
+        let result = try await runner.run(command)
+        guard result.succeeded else {
+            throw ClaudeAccountError.commandFailed(Self.failureMessage(from: result))
+        }
+    }
+
+    public func clearCooldown(
+        profile: String,
+        paths: ClaudeAccountPaths,
+        customManagerPath: String = "",
+        preserveAuthEnvironment: Bool = false
+    ) async throws {
+        if paths.hasDualStateConflict {
+            throw ClaudeAccountError.ambiguousDualState(
+                primary: paths.stateFileURL.path,
+                legacy: paths.resolvedLegacyConflictStatePath
+            )
+        }
+        let validatedName = try ProfileNameValidator.validate(profile)
+
+        guard let managerURL = resolveManagerExecutable(
+            paths: paths,
+            customManagerPath: customManagerPath
+        ) else {
+            throw ClaudeAccountError.managerNotFound
+        }
+
+        let arguments = managerURL.lastPathComponent == "claude"
+            ? ["account", "cooldown", "clear", validatedName, "--json"]
+            : ["cooldown", "clear", validatedName, "--json"]
+
+        let command = SubprocessCommand(
+            executableURL: managerURL,
+            arguments: arguments,
+            environmentOverrides: Self.homeEnvironmentOverrides(for: paths),
+            preserveAuthEnvironment: preserveAuthEnvironment,
+            timeout: .seconds(10)
+        )
+
+        let result = try await runner.run(command)
+        guard result.succeeded else {
+            throw ClaudeAccountError.commandFailed(Self.failureMessage(from: result))
+        }
+    }
+
+    @discardableResult
+    public func failover(
+        from: String? = nil,
+        to: String? = nil,
+        duration: String? = nil,
+        kind: String = "manual",
+        reason: String? = nil,
+        paths: ClaudeAccountPaths,
+        customManagerPath: String = "",
+        preserveAuthEnvironment: Bool = false
+    ) async throws -> CLIFailoverResult? {
+        if paths.hasDualStateConflict {
+            throw ClaudeAccountError.ambiguousDualState(
+                primary: paths.stateFileURL.path,
+                legacy: paths.resolvedLegacyConflictStatePath
+            )
+        }
+
+        guard let managerURL = resolveManagerExecutable(
+            paths: paths,
+            customManagerPath: customManagerPath
+        ) else {
+            throw ClaudeAccountError.managerNotFound
+        }
+
+        var arguments = managerURL.lastPathComponent == "claude"
+            ? ["account", "failover"]
+            : ["failover"]
+
+        if let from = Self.nilIfBlank(from) {
+            let validatedFrom = try ProfileNameValidator.validate(from)
+            arguments.append(contentsOf: ["--from", validatedFrom])
+        }
+        if let to = Self.nilIfBlank(to) {
+            let validatedTo = try ProfileNameValidator.validate(to)
+            arguments.append(contentsOf: ["--to", validatedTo])
+        }
+        if let duration = Self.nilIfBlank(duration) {
+            guard duration.unicodeScalars.allSatisfy({
+                (0x30...0x39).contains($0.value) || (0x61...0x7A).contains($0.value) || (0x41...0x5A).contains($0.value)
+            }) else {
+                throw ClaudeAccountError.commandFailed("Invalid failover duration `\(duration)`.")
+            }
+            arguments.append(contentsOf: ["--for", duration])
+        }
+        let trimmedKind = kind.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKind.isEmpty {
+            arguments.append(contentsOf: ["--kind", trimmedKind])
+        }
+        if let cleanReason = Self.nilIfBlank(reason) {
+            arguments.append(contentsOf: ["--reason", cleanReason])
+        }
+        arguments.append("--json")
+
+        let command = SubprocessCommand(
+            executableURL: managerURL,
+            arguments: arguments,
+            environmentOverrides: Self.homeEnvironmentOverrides(for: paths),
+            preserveAuthEnvironment: preserveAuthEnvironment,
+            timeout: .seconds(10)
+        )
+
+        let result = try await runner.run(command)
+        guard result.succeeded else {
+            throw ClaudeAccountError.commandFailed(Self.failureMessage(from: result))
+        }
+        return Self.parseFailoverJSON(result.stdout)
     }
 
     public func verifyAuthStatus(
@@ -858,6 +1156,87 @@ public final class ClaudeAccountService: Sendable {
         guard result.succeeded else {
             throw ClaudeAccountError.commandFailed(Self.failureMessage(from: result))
         }
+    }
+
+    // MARK: - Non-Credential Local Diagnostics
+
+    public static func inspectProfileDiagnostics(for profiles: [AccountProfile]) -> [String: ProfileDiagnostics] {
+        let fm = FileManager.default
+        let decoder = JSONDecoder()
+        var diagnosticsByProfile: [String: ProfileDiagnostics] = [:]
+
+        for profile in profiles {
+            var lastUpdateFailed = false
+            var lastUpdateOutcome: String?
+            var lastUpdateStatus: String?
+            var lastUpdateVersionFrom: String?
+            var lastUpdateTimestamp: String?
+
+            let updateMarkerURL = profile.configDir.appendingPathComponent(".last-update-result.json", isDirectory: false)
+            if let attrs = try? fm.attributesOfItem(atPath: updateMarkerURL.path),
+               (attrs[.type] as? FileAttributeType) == .typeRegular,
+               let data = try? Data(contentsOf: updateMarkerURL),
+               let decoded = try? decoder.decode(AllowlistedUpdateResult.self, from: data) {
+                lastUpdateOutcome = nilIfBlank(decoded.outcome)
+                lastUpdateFailed = (lastUpdateOutcome?.lowercased() == "failed")
+                lastUpdateStatus = nilIfBlank(decoded.status)
+                lastUpdateVersionFrom = nilIfBlank(decoded.versionFrom)
+                lastUpdateTimestamp = nilIfBlank(decoded.timestamp)
+            }
+
+            let settingsURL = profile.configDir.appendingPathComponent("settings.json", isDirectory: false)
+            let settingsAttrs = try? fm.attributesOfItem(atPath: settingsURL.path)
+            let isSettingsSymlinked = (settingsAttrs?[.type] as? FileAttributeType) == .typeSymbolicLink
+
+            var remoteControlAtStartupEnabled = false
+            var isSettingsDirectory: ObjCBool = false
+            if fm.fileExists(atPath: settingsURL.path, isDirectory: &isSettingsDirectory),
+               !isSettingsDirectory.boolValue,
+               let data = try? Data(contentsOf: settingsURL),
+               let decodedSettings = try? decoder.decode(AllowlistedSettingsStartup.self, from: data) {
+                remoteControlAtStartupEnabled = (decodedSettings.remoteControlAtStartup == true)
+            }
+
+            diagnosticsByProfile[profile.name] = ProfileDiagnostics(
+                profileName: profile.name,
+                lastUpdateFailed: lastUpdateFailed,
+                lastUpdateOutcome: lastUpdateOutcome,
+                lastUpdateStatus: lastUpdateStatus,
+                lastUpdateVersionFrom: lastUpdateVersionFrom,
+                lastUpdateTimestamp: lastUpdateTimestamp,
+                remoteControlAtStartupEnabled: remoteControlAtStartupEnabled,
+                isSettingsSymlinked: isSettingsSymlinked
+            )
+        }
+
+        return diagnosticsByProfile
+    }
+
+    @discardableResult
+    public static func clearFailedUpdateMarkers(for profiles: [AccountProfile]) throws -> Int {
+        let fm = FileManager.default
+        let decoder = JSONDecoder()
+        var visitedPaths: Set<String> = []
+        var removedCount = 0
+
+        for profile in profiles {
+            let markerURL = profile.configDir.appendingPathComponent(".last-update-result.json", isDirectory: false)
+            let canonical = canonicalPath(markerURL)
+            guard visitedPaths.insert(canonical).inserted else { continue }
+
+            guard let attrs = try? fm.attributesOfItem(atPath: markerURL.path),
+                  (attrs[.type] as? FileAttributeType) == .typeRegular,
+                  let data = try? Data(contentsOf: markerURL),
+                  let decoded = try? decoder.decode(AllowlistedUpdateResult.self, from: data),
+                  nilIfBlank(decoded.outcome)?.lowercased() == "failed" else {
+                continue
+            }
+
+            try fm.removeItem(at: markerURL)
+            removedCount += 1
+        }
+
+        return removedCount
     }
 
     // MARK: - Helpers
@@ -1151,12 +1530,16 @@ private struct RawVersionProbe: Decodable {
 private struct RawStateFile: Decodable {
     let active: String?
     let realClaude: String?
+    let timezone: String?
     let profiles: [String: RawProfile]?
+    let handoffs: [String: ProfileHandoffSpec]?
 
     enum CodingKeys: String, CodingKey {
         case active
         case realClaude = "real_claude"
+        case timezone
         case profiles
+        case handoffs
     }
 }
 
@@ -1164,17 +1547,35 @@ private struct RawProfile: Decodable {
     let configDir: String
     let createdAt: UInt64?
     let authKind: ProfileAuthKind
+    let label: String?
+    let priority: Int?
+    let enabled: Bool?
+    let schedule: ProfileSchedule?
+    let cooldown: ProfileCooldown?
+    let lastUsedAt: UInt64?
 
     enum CodingKeys: String, CodingKey {
         case configDir = "config_dir"
         case createdAt = "created_at"
         case authentication
+        case label
+        case priority
+        case enabled
+        case schedule
+        case cooldown
+        case lastUsedAt = "last_used_at"
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.configDir = try container.decode(String.self, forKey: .configDir)
         self.createdAt = try container.decodeIfPresent(UInt64.self, forKey: .createdAt)
+        self.label = try container.decodeIfPresent(String.self, forKey: .label)
+        self.priority = try container.decodeIfPresent(Int.self, forKey: .priority)
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
+        self.schedule = try? container.decodeIfPresent(ProfileSchedule.self, forKey: .schedule)
+        self.cooldown = try? container.decodeIfPresent(ProfileCooldown.self, forKey: .cooldown)
+        self.lastUsedAt = try container.decodeIfPresent(UInt64.self, forKey: .lastUsedAt)
         if let rawAuth = try container.decodeIfPresent(String.self, forKey: .authentication) {
             switch rawAuth {
             case "oauth", "o_auth":
@@ -1187,6 +1588,136 @@ private struct RawProfile: Decodable {
         } else {
             self.authKind = .oauth
         }
+    }
+}
+
+private struct FlexibleTimestamp: Decodable {
+    let date: Date
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let epochInt = try? container.decode(UInt64.self) {
+            self.date = Date(timeIntervalSince1970: TimeInterval(epochInt))
+            return
+        }
+        if let epochDouble = try? container.decode(Double.self) {
+            self.date = Date(timeIntervalSince1970: epochDouble)
+            return
+        }
+        if let text = try? container.decode(String.self) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let parsed = fractional.date(from: trimmed) {
+                self.date = parsed
+                return
+            }
+            let whole = ISO8601DateFormatter()
+            whole.formatOptions = [.withInternetDateTime]
+            if let parsed = whole.date(from: trimmed) {
+                self.date = parsed
+                return
+            }
+        }
+        throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported timestamp format")
+    }
+}
+
+private struct RawCLIEnvelope<T: Decodable>: Decodable {
+    let schemaVersion: Int?
+    let ok: Bool
+    let command: String?
+    let data: T?
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case ok
+        case command
+        case data
+    }
+}
+
+private struct RawCLICooldownInfo: Decodable {
+    let untilEpoch: FlexibleTimestamp?
+    let until: FlexibleTimestamp?
+    let untilRFC3339: FlexibleTimestamp?
+    let reason: String?
+    let kind: String?
+    let source: String?
+
+    enum CodingKeys: String, CodingKey {
+        case untilEpoch = "until_epoch"
+        case until
+        case untilRFC3339 = "until_rfc3339"
+        case reason
+        case kind
+        case source
+    }
+
+    var resolvedUntil: Date? {
+        untilEpoch?.date ?? until?.date ?? untilRFC3339?.date
+    }
+}
+
+private struct RawCLIStatusProfile: Decodable {
+    let name: String
+    let active: Bool?
+    let isActive: Bool?
+    let enabled: Bool?
+    let readiness: String?
+    let status: String?
+    let label: String?
+    let priority: Int?
+    let configDir: String?
+    let effectiveCooldown: RawCLICooldownInfo?
+    let cooldown: RawCLICooldownInfo?
+    let cooldownUntil: FlexibleTimestamp?
+    let cooldownReason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case active
+        case isActive = "is_active"
+        case enabled
+        case readiness
+        case status
+        case label
+        case priority
+        case configDir = "config_dir"
+        case effectiveCooldown = "effective_cooldown"
+        case cooldown
+        case cooldownUntil = "cooldown_until"
+        case cooldownReason = "cooldown_reason"
+    }
+}
+
+private struct RawCLIStatusData: Decodable {
+    let active: String?
+    let recommended: String?
+    let nextAvailableAt: FlexibleTimestamp?
+    let profiles: [RawCLIStatusProfile]?
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case recommended
+        case nextAvailableAt = "next_available_at"
+        case profiles
+    }
+}
+
+private struct RawCLIFailoverData: Decodable {
+    let from: String?
+    let to: String?
+    let cooldownUntil: FlexibleTimestamp?
+    let cooldownUntilEpoch: FlexibleTimestamp?
+    let nextAvailableAt: FlexibleTimestamp?
+
+    enum CodingKeys: String, CodingKey {
+        case from
+        case to
+        case cooldownUntil = "cooldown_until"
+        case cooldownUntilEpoch = "cooldown_until_epoch"
+        case nextAvailableAt = "next_available_at"
     }
 }
 
@@ -1207,5 +1738,43 @@ private struct AllowlistedAuthStatus: Decodable {
         case planTier
         case orgName
         case authMethod
+    }
+}
+
+private struct AllowlistedUpdateResult: Decodable {
+    let outcome: String?
+    let status: String?
+    let versionFrom: String?
+    let timestamp: String?
+
+    enum CodingKeys: String, CodingKey {
+        case outcome
+        case status
+        case versionFrom = "version_from"
+        case timestamp
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.outcome = try container.decodeIfPresent(String.self, forKey: .outcome)
+        self.status = try container.decodeIfPresent(String.self, forKey: .status)
+        self.versionFrom = try container.decodeIfPresent(String.self, forKey: .versionFrom)
+        if let stringTimestamp = try? container.decodeIfPresent(String.self, forKey: .timestamp) {
+            self.timestamp = stringTimestamp
+        } else if let intTimestamp = try? container.decodeIfPresent(Int64.self, forKey: .timestamp) {
+            self.timestamp = String(intTimestamp)
+        } else if let doubleTimestamp = try? container.decodeIfPresent(Double.self, forKey: .timestamp) {
+            self.timestamp = String(doubleTimestamp)
+        } else {
+            self.timestamp = nil
+        }
+    }
+}
+
+private struct AllowlistedSettingsStartup: Decodable {
+    let remoteControlAtStartup: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case remoteControlAtStartup
     }
 }

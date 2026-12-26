@@ -1308,3 +1308,501 @@ fn seed_legacy_case_collision(
     .unwrap();
     shim
 }
+
+
+fn write_fake_claude_script(path: &Path) {
+    fs::write(
+        path,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then\n\
+           printf '2.1.144 (Claude Code)\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1 $2 $3\" = \"auth status --json\" ]; then\n\
+           printf '{\"loggedIn\":true,\"authMethod\":\"oauth\",\"subscriptionType\":\"max\",\"loginExpiresAt\":\"2099-01-01T00:00:00Z\",\"accessToken\":\"must-not-appear\",\"email\":\"hidden@example.invalid\"}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"auth\" ]; then exit 0; fi\n\
+         printf 'exec-ok:%s\\n' \"$*\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn concurrent_failover_cas_storm_switches_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let account_home = temp.path().join("account-home");
+    let fake_claude = temp.path().join("real-claude");
+    let binary = Path::new(env!("CARGO_BIN_EXE_claude-account"));
+    write_fake_claude_script(&fake_claude);
+
+    run(
+        binary,
+        &account_home,
+        &["install", "--real", fake_claude.to_str().unwrap()],
+    );
+    run(binary, &account_home, &["add", "a"]);
+    run(binary, &account_home, &["add", "b"]);
+    run(binary, &account_home, &["add", "c"]);
+
+    // Spawn 8 parallel failover --if-active a --for 5h --json processes.
+    let mut children: Vec<Child> = Vec::new();
+    for _ in 0..8 {
+        let child = Command::new(binary)
+            .env("CLAUDE_ACCOUNT_HOME", &account_home)
+            .args(["failover", "--if-active", "a", "--for", "5h", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push(child);
+    }
+
+    let mut succeeded = 0usize;
+    let mut cas_mismatches = 0usize;
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        let code = output.status.code().unwrap_or(-1);
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "expected JSON stdout (exit {code}): {e}\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        assert_eq!(parsed["schema_version"], 1);
+        match code {
+            0 => {
+                succeeded += 1;
+                assert_eq!(parsed["ok"], true);
+                assert_eq!(parsed["command"], "failover");
+                assert_eq!(parsed["data"]["from"], "a");
+                assert_eq!(parsed["data"]["to"], "b");
+            }
+            4 => {
+                cas_mismatches += 1;
+                assert_eq!(parsed["ok"], false);
+                assert_eq!(parsed["error"]["code"], "cas_mismatch");
+            }
+            other => panic!("unexpected exit code {other}: {parsed}"),
+        }
+    }
+
+    assert_eq!(succeeded, 1, "exactly 1 worker should win CAS failover");
+    assert_eq!(cas_mismatches, 7, "7 workers should hit exit 4 cas_mismatch");
+
+    // Verify state.json is valid and `b` is active (never skipped to `c`).
+    let state_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(account_home.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state_json["version"], 1);
+    assert_eq!(state_json["active"], "b");
+    assert!(state_json["profiles"]["a"]["cooldown"]["until"]
+        .as_u64()
+        .is_some());
+}
+
+#[test]
+fn install_path_and_doctor_json_and_fix_oracle() {
+    let temp = tempfile::tempdir().unwrap();
+    let account_home = temp.path().join("account-home");
+    let fake_claude = temp.path().join("real-claude");
+    let binary = Path::new(env!("CARGO_BIN_EXE_claude-account"));
+    write_fake_claude_script(&fake_claude);
+
+    let install_out = run(
+        binary,
+        &account_home,
+        &["install", "--real", fake_claude.to_str().unwrap(), "--json"],
+    );
+    let install_json: serde_json::Value = serde_json::from_slice(&install_out.stdout).unwrap();
+    assert_eq!(install_json["ok"], true);
+    assert_eq!(install_json["command"], "install");
+
+    let bin_dir = account_home.join("bin");
+    assert!(bin_dir.join("claude").is_symlink());
+    assert!(bin_dir.join("claude-account").is_symlink());
+    assert_eq!(
+        fs::metadata(account_home.join("profiles"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let prepended_path = format!("{}:{existing_path}", bin_dir.display());
+
+    // Healthy doctor --json oracle with <home>/bin prepended to PATH.
+    let doc_ok = run_with_environment(
+        &bin_dir.join("claude-account"),
+        &account_home,
+        &["doctor", "--json"],
+        &[("PATH", &prepended_path)],
+    );
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_ok.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true);
+    assert_eq!(doc_json["data"]["healthy"], true);
+    assert_eq!(doc_json["data"]["error_count"], 0);
+    let checks = doc_json["data"]["checks"].as_array().unwrap();
+    assert!(checks
+        .iter()
+        .any(|c| c["id"] == "path_precedence" && c["status"] == "ok"));
+
+    // Introduce safe-to-fix drift: remove bin/claude-account, loosen profiles/ to 0755, add failed update marker.
+    fs::remove_file(bin_dir.join("claude-account")).unwrap();
+    fs::set_permissions(
+        account_home.join("profiles"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(
+        account_home.join(".last-update-result.json"),
+        r#"{"success":false,"error":"simulated failure"}"#,
+    )
+    .unwrap();
+
+    let doc_bad = invoke(
+        binary,
+        &account_home,
+        &["doctor", "--json"],
+        &[("PATH", &prepended_path)],
+    );
+    assert_eq!(doc_bad.status.code(), Some(5));
+    let bad_json: serde_json::Value = serde_json::from_slice(&doc_bad.stdout).unwrap();
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["error"]["code"], "doctor_errors");
+    assert_eq!(bad_json["data"]["healthy"], false);
+
+    // Run doctor --fix --json -> repairs symlink, permissions, and update marker; exits 0!
+    let doc_fixed = run_with_environment(
+        binary,
+        &account_home,
+        &["doctor", "--fix", "--json"],
+        &[("PATH", &prepended_path)],
+    );
+    let fixed_json: serde_json::Value = serde_json::from_slice(&doc_fixed.stdout).unwrap();
+    assert_eq!(fixed_json["ok"], true);
+    assert_eq!(fixed_json["data"]["healthy"], true);
+    assert!(fixed_json["data"]["fixed_count"].as_u64().unwrap() >= 3);
+    assert!(bin_dir.join("claude-account").is_symlink());
+    assert_eq!(
+        fs::metadata(account_home.join("profiles"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(!account_home.join(".last-update-result.json").exists());
+}
+
+#[test]
+fn passive_jsonl_rate_limit_drives_status_and_automatic_failover() {
+    let temp = tempfile::tempdir().unwrap();
+    let account_home = temp.path().join("account-home");
+    let fake_claude = temp.path().join("real-claude");
+    let binary = Path::new(env!("CARGO_BIN_EXE_claude-account"));
+    write_fake_claude_script(&fake_claude);
+
+    run(
+        binary,
+        &account_home,
+        &["install", "--real", fake_claude.to_str().unwrap()],
+    );
+    run(binary, &account_home, &["add", "alpha"]);
+    run(binary, &account_home, &["add", "beta"]);
+
+    // Seed an anonymized future weekly rate_limit record inside alpha's local JSONL.
+    let project_dir = account_home.join("profiles/alpha/projects/sample");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::write(
+        project_dir.join("session.jsonl"),
+        concat!(
+            r#"{"type":"assistant","error":"rate_limit","isApiErrorMessage":true,"#,
+            r#""timestamp":"2099-05-10T09:00:00Z","sessionId":"sess-99","cwd":"/workspace/sample","gitBranch":"main","#,
+            r#""message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit · resets May 17, 2099 at 1:00 PM (UTC)"}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let st = run(binary, &account_home, &["status", "--json"]);
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_json["data"]["active"], "alpha");
+    assert_eq!(st_json["data"]["recommended"], "beta");
+    let alpha_entry = st_json["data"]["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_entry["status"], "cooled_down");
+    assert_eq!(alpha_entry["effective_cooldown"]["source"], "jsonl");
+    assert_eq!(
+        alpha_entry["effective_cooldown"]["until_rfc3339"],
+        "2099-05-17T13:00:00Z"
+    );
+
+    // Failover without --for or --until automatically derives cooldown from JSONL!
+    let fo = run(binary, &account_home, &["failover", "--json"]);
+    let fo_json: serde_json::Value = serde_json::from_slice(&fo.stdout).unwrap();
+    assert_eq!(fo_json["data"]["from"], "alpha");
+    assert_eq!(fo_json["data"]["to"], "beta");
+    assert_eq!(
+        fo_json["data"]["cooldown_until_rfc3339"],
+        "2099-05-17T13:00:00Z"
+    );
+}
+
+#[test]
+fn json_envelopes_exit_codes_exec_dry_run_handoffs_schedule_and_cooldown_crud() {
+    let temp = tempfile::tempdir().unwrap();
+    let account_home = temp.path().join("account-home");
+    let fake_claude = temp.path().join("real-claude");
+    let work_dir = temp.path().join("workspace");
+    fs::create_dir_all(&work_dir).unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_claude-account"));
+    write_fake_claude_script(&fake_claude);
+
+    run(
+        binary,
+        &account_home,
+        &["install", "--real", fake_claude.to_str().unwrap()],
+    );
+    run(binary, &account_home, &["add", "alpha"]);
+    run(binary, &account_home, &["add", "beta"]);
+
+    // Global config timezone
+    let cfg = run(
+        binary,
+        &account_home,
+        &["config", "set", "--timezone", "UTC", "--json"],
+    );
+    let cfg_json: serde_json::Value = serde_json::from_slice(&cfg.stdout).unwrap();
+    assert_eq!(cfg_json["data"]["timezone"], "UTC");
+
+    // Schedule set / clear
+    let sched = run(
+        binary,
+        &account_home,
+        &[
+            "schedule",
+            "set",
+            "alpha",
+            "--weekly",
+            "sunday 13:00",
+            "--tz",
+            "UTC",
+            "--has-5h-window",
+            "true",
+            "--priority",
+            "1",
+            "--label",
+            "Primary",
+            "--json",
+        ],
+    );
+    let sched_json: serde_json::Value = serde_json::from_slice(&sched.stdout).unwrap();
+    assert_eq!(sched_json["data"]["label"], "Primary");
+    assert_eq!(sched_json["data"]["priority"], 1);
+    assert_eq!(
+        sched_json["data"]["schedule"]["weekly_reset"]["weekday"],
+        "sunday"
+    );
+    assert_eq!(sched_json["data"]["schedule"]["has_5h_window"], true);
+
+    // Handoff CRUD
+    let state_md = work_dir.join("STATE.md");
+    let resume_md = work_dir.join("RESUME.md");
+    run(
+        binary,
+        &account_home,
+        &[
+            "handoff",
+            "set",
+            "default",
+            "--cwd",
+            work_dir.to_str().unwrap(),
+            "--state-file",
+            state_md.to_str().unwrap(),
+            "--resume-prompt",
+            resume_md.to_str().unwrap(),
+            "--launch-arg",
+            "--verbose",
+            "--json",
+        ],
+    );
+    let show_h = run(
+        binary,
+        &account_home,
+        &["handoff", "show", "default", "--json"],
+    );
+    let show_h_json: serde_json::Value = serde_json::from_slice(&show_h.stdout).unwrap();
+    assert_eq!(
+        show_h_json["data"]["handoff"]["cwd"],
+        work_dir.to_str().unwrap()
+    );
+    assert_eq!(show_h_json["data"]["handoff"]["launch_args"][0], "--verbose");
+
+    // Relative path rejected for handoff
+    let bad_h = invoke(
+        binary,
+        &account_home,
+        &["handoff", "set", "bad", "--cwd", "relative/path", "--json"],
+        &[],
+    );
+    assert_eq!(bad_h.status.code(), Some(1));
+
+    // Plain-text list and current remain 100% backward-compatible with schedules/handoffs present!
+    let plain_list = String::from_utf8(run(binary, &account_home, &["list"]).stdout).unwrap();
+    assert_eq!(plain_list, "* alpha\n  beta\n");
+    let plain_current =
+        String::from_utf8(run(binary, &account_home, &["current"]).stdout).unwrap();
+    assert_eq!(plain_current, "alpha\n");
+
+    // exec --dry-run --json does NOT mutate global active!
+    let dry = run(
+        binary,
+        &account_home,
+        &[
+            "exec",
+            "--profile",
+            "beta",
+            "--cwd",
+            work_dir.to_str().unwrap(),
+            "--resume",
+            "sess-42",
+            "--dry-run",
+            "--json",
+            "--",
+            "--model",
+            "sonnet",
+        ],
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(dry_json["command"], "exec");
+    assert_eq!(dry_json["data"]["profile"], "beta");
+    assert_eq!(
+        dry_json["data"]["argv"],
+        serde_json::json!(["--resume", "sess-42", "--model", "sonnet"])
+    );
+    assert_eq!(
+        dry_json["data"]["env_set"]["CLAUDE_CONFIG_DIR"],
+        account_home.join("profiles/beta").to_str().unwrap()
+    );
+    assert!(dry_json["data"]["env_unset"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "ANTHROPIC_API_KEY"));
+    // Active is still alpha!
+    let still_alpha = String::from_utf8(run(binary, &account_home, &["current"]).stdout).unwrap();
+    assert_eq!(still_alpha.trim(), "alpha");
+
+    // env --sh emits POSIX single-quoted exports and unsets
+    let env_sh =
+        String::from_utf8(run(binary, &account_home, &["env", "beta", "--sh"]).stdout).unwrap();
+    assert!(env_sh.contains("export CLAUDE_CONFIG_DIR='"));
+    assert!(env_sh.contains("unset ANTHROPIC_API_KEY"));
+
+    // status --verify-auth --json exposes ONLY allowlisted non-secret fields
+    let st = run(
+        binary,
+        &account_home,
+        &["status", "--verify-auth", "--json"],
+    );
+    let st_raw = String::from_utf8(st.stdout).unwrap();
+    assert!(!st_raw.contains("must-not-appear"));
+    assert!(!st_raw.contains("hidden@example.invalid"));
+    let st_json: serde_json::Value = serde_json::from_str(&st_raw).unwrap();
+    assert_eq!(st_json["data"]["profiles"][0]["auth"]["logged_in"], true);
+    assert_eq!(st_json["data"]["profiles"][0]["auth"]["plan_tier"], "max");
+
+    // Cooldown set/list/clear + exit 3 when all cooled down
+    run(
+        binary,
+        &account_home,
+        &[
+            "cooldown",
+            "set",
+            "alpha",
+            "--for",
+            "2h",
+            "--kind",
+            "5h",
+            "--reason",
+            "limit hit",
+            "--json",
+        ],
+    );
+    run(
+        binary,
+        &account_home,
+        &["cooldown", "set", "beta", "--for", "1h", "--json"],
+    );
+
+    let cd_list = run(binary, &account_home, &["cooldown", "list", "--json"]);
+    let cd_list_json: serde_json::Value = serde_json::from_slice(&cd_list.stdout).unwrap();
+    assert_eq!(
+        cd_list_json["data"]["cooldowns"].as_array().unwrap().len(),
+        2
+    );
+
+    // Recommend exits 3 when all eligible profiles are in cooldown, reporting beta as earliest next_available_profile.
+    let rec_none = invoke(binary, &account_home, &["recommend", "--json"], &[]);
+    assert_eq!(rec_none.status.code(), Some(3));
+    let rec_none_json: serde_json::Value = serde_json::from_slice(&rec_none.stdout).unwrap();
+    assert_eq!(rec_none_json["ok"], false);
+    assert_eq!(rec_none_json["error"]["code"], "no_eligible_profile");
+    assert_eq!(rec_none_json["data"]["next_available_profile"], "beta");
+    assert!(rec_none_json["data"]["next_available_at"]
+        .as_u64()
+        .is_some());
+
+    // Failover with no replacement still persists cooldown and exits 3!
+    let fo_none = invoke(
+        binary,
+        &account_home,
+        &["failover", "--from", "alpha", "--for", "3h", "--json"],
+        &[],
+    );
+    assert_eq!(fo_none.status.code(), Some(3));
+    let fo_none_json: serde_json::Value = serde_json::from_slice(&fo_none.stdout).unwrap();
+    assert_eq!(fo_none_json["data"]["from"], "alpha");
+    assert!(fo_none_json["data"]["to"].is_null());
+    assert_eq!(fo_none_json["data"]["next_available_profile"], "beta");
+    assert!(fo_none_json["data"]["handoffs"]["default"].is_object());
+
+    // Usage error with --json exits 2 with JSON error envelope.
+    let usage_err = invoke(binary, &account_home, &["--json", "cooldown", "set"], &[]);
+    assert_eq!(usage_err.status.code(), Some(2));
+    let usage_json: serde_json::Value = serde_json::from_slice(&usage_err.stdout).unwrap();
+    assert_eq!(usage_json["ok"], false);
+    assert_eq!(usage_json["error"]["code"], "usage_error");
+
+    // Clean up cooldowns, schedule, handoff
+    run(
+        binary,
+        &account_home,
+        &["cooldown", "clear", "beta", "--json"],
+    );
+    run(
+        binary,
+        &account_home,
+        &["schedule", "clear", "alpha", "--json"],
+    );
+    run(
+        binary,
+        &account_home,
+        &["handoff", "remove", "default", "--json"],
+    );
+    let h_list = run(binary, &account_home, &["handoff", "list", "--json"]);
+    let h_list_json: serde_json::Value = serde_json::from_slice(&h_list.stdout).unwrap();
+    assert!(h_list_json["data"]["handoffs"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+}

@@ -67,14 +67,20 @@ public final class SwitchHUDController {
         let originY = floor(visibleFrame.maxY - targetSize.height - 24.0)
         let frame = NSRect(origin: NSPoint(x: originX, y: originY), size: targetSize)
 
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panel.setFrame(frame, display: true)
-        panel.alphaValue = 0.0
-        panel.orderFrontRegardless()
+        if reduceMotion {
+            panel.alphaValue = 1.0
+            panel.orderFrontRegardless()
+        } else {
+            panel.alphaValue = 0.0
+            panel.orderFrontRegardless()
 
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.14
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1.0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1.0
+            }
         }
 
         dismissTask = Task { @MainActor [weak self] in
@@ -95,6 +101,11 @@ public final class SwitchHUDController {
 
     private func fadeOut(expectedGeneration: UInt64) {
         guard let panel else { return }
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.orderOut(nil)
+            return
+        }
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.25
